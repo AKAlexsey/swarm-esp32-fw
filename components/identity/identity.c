@@ -10,6 +10,7 @@
 #include "esp_system.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "sw_nvs.h"
 #include "sw_otl.h"
 
 /* Contract 5.6: when no hash is stored for the running slot (image flashed over USB) the firmware may report
@@ -19,6 +20,9 @@
 #ifndef IDENTITY_REPORT_PARTITION_SHA
 #define IDENTITY_REPORT_PARTITION_SHA 0
 #endif
+
+_Static_assert(SW_NVS_ERR_NO_FREE_PAGES == ESP_ERR_NVS_NO_FREE_PAGES, "sw_nvs.h out of sync with nvs.h");
+_Static_assert(SW_NVS_ERR_NEW_VERSION == ESP_ERR_NVS_NEW_VERSION_FOUND, "sw_nvs.h out of sync with nvs.h");
 
 #define NS "swarm"
 #define KEY_ID "id"
@@ -85,8 +89,10 @@ static void load_running_hash(const esp_partition_t *running)
 void identity_init(void)
 {
     esp_err_t e = nvs_flash_init();
-    if (e != ESP_OK) {
-        /* corrupt / foreign / full NVS: wipe once and retry; if that fails too, run without persistence */
+    if (sw_nvs_wipe_allowed(e)) {
+        /* blank/truncated or newer-format NVS: wipe once and retry. Any OTHER error leaves the partition alone (the
+         * stored id may still be readable after a transient fault) and the firmware runs without persistence:
+         * id "" and set_id -> error/storage. */
         if (nvs_flash_erase() == ESP_OK) {
             e = nvs_flash_init();
         }

@@ -8,6 +8,7 @@
 #include "sw_fmt.h"
 #include "sw_lp.h"
 #include "sw_mj.h"
+#include "sw_nvs.h"
 #include "sw_otl.h"
 #include "t.h"
 
@@ -652,6 +653,25 @@ void test_fmt(void)
 }
 
 /* ------------------------------------------------------------------ OTA decisions, id, baud */
+void test_nvs_policy(void)
+{
+    CHECK(sw_nvs_wipe_allowed(0x110d));          /* ESP_ERR_NVS_NO_FREE_PAGES */
+    CHECK(sw_nvs_wipe_allowed(0x1110));          /* ESP_ERR_NVS_NEW_VERSION_FOUND */
+    CHECK(!sw_nvs_wipe_allowed(0));              /* ESP_OK */
+    CHECK(!sw_nvs_wipe_allowed(-1));             /* ESP_FAIL */
+    CHECK(!sw_nvs_wipe_allowed(0x101));          /* ESP_ERR_NO_MEM */
+    CHECK(!sw_nvs_wipe_allowed(0x102));          /* ESP_ERR_INVALID_ARG */
+    CHECK(!sw_nvs_wipe_allowed(0x103));          /* ESP_ERR_INVALID_STATE */
+    CHECK(!sw_nvs_wipe_allowed(0x1101));         /* NVS_NOT_INITIALIZED */
+    CHECK(!sw_nvs_wipe_allowed(0x1102));         /* NVS_NOT_FOUND */
+    CHECK(!sw_nvs_wipe_allowed(0x110b));         /* NVS_INVALID_STATE */
+    CHECK(!sw_nvs_wipe_allowed(0x110f));         /* NVS_PART_NOT_FOUND (bad partition table) */
+    CHECK(!sw_nvs_wipe_allowed(0x1111));         /* XTS_ENCR_FAILED */
+    CHECK(!sw_nvs_wipe_allowed(0x1119));         /* WRONG_ENCRYPTION */
+    CHECK(!sw_nvs_wipe_allowed(0x110c));         /* neighbours of the two allowed codes */
+    CHECK(!sw_nvs_wipe_allowed(0x110e));
+}
+
 void test_otl(void)
 {
     uint32_t b;

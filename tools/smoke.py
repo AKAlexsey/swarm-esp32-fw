@@ -7,7 +7,8 @@
 Checks: hello within 3 s of reset and exactly once, field formats, info (<= 500 ms), ping (<= 200 ms), rid echo,
 every error reply (bad_json, unknown_cmd, bad_arg, bad_line), set_id persistence across a `reboot`, the OTA
 command error paths that need no transfer (size, baud, bad args, ota_end/ota_abort/ota_confirm with nothing
-running), and that NO line other than JSON objects (and the ROM boot banner right after a reset) ever appears.
+running), and that NO line other than JSON objects (and the genuine ROM boot banner lines within 1 s after a reset)
+ever appears.
 Exit code 0 = all checks passed.
 """
 import argparse
@@ -18,8 +19,29 @@ import time
 
 import serial
 
-ROM_BANNER = re.compile(r"^(ets |rst:|configsip|clk_drv|mode:|load:|entry |flash read err|ho \d|SPIWP|csum|"
-                        r"Brownout|invalid header|Falling back|E \(\d+\))")
+# Genuine ESP32 ROM boot lines, matched in full (a log line such as "E (123) foo: bar", a brownout or "invalid header"
+# message, or any line with non-ASCII bytes is NOT banner). Example of a normal boot:
+#   ets Jun  8 2016 00:22:57 / rst:0x1 (POWERON_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT) / configsip: 0, SPIWP:0xee /
+#   clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00 / mode:DIO, clock div:2 /
+#   load:0x3fff0030,len:7176 / ho 0 tail 12 room 4 / entry 0x400805f8
+ROM_BANNER = re.compile(
+    r"^(ets [A-Z][a-z]{2} [ \d]\d \d{4} \d\d:\d\d:\d\d"
+    r"|rst:0x[0-9a-f]+ \([A-Z0-9_]+\),boot:0x[0-9a-f]+ \([A-Z0-9_]+\)"
+    r"|configsip: \d+, SPIWP:0x[0-9a-f]+"
+    r"|clk_drv:0x[0-9a-f]{2}(,[a-z0-9]+_drv:0x[0-9a-f]{2})*"
+    r"|mode:[A-Z]+, clock div:\d+"
+    r"|load:0x[0-9a-f]+,len:\d+"
+    r"|ho \d+ tail \d+ room \d+"
+    r"|entry 0x[0-9a-f]+)$")
+BANNER_WINDOW_S = 1.0     # the ROM banner can only appear within about this long after a reset
+
+
+def is_rom_banner(text, since_reset):
+    """True only for a genuine ROM boot line seen within BANNER_WINDOW_S after a reset (since_reset in seconds,
+    None = no reset happened, so no banner is possible). Everything else on UART0 that is not a JSON object is stray."""
+    return (since_reset is not None and 0.0 <= since_reset <= BANNER_WINDOW_S
+            and text.isascii() and ROM_BANNER.match(text) is not None)
+
 MAC_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
 ID_RE = re.compile(r"^[A-Z0-9_]{1,16}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -38,6 +60,7 @@ class Smoke:
         self.buf = b""
         self.stray = []        # non-JSON lines that are not ROM banner
         self.banner = []
+        self.reset_at = None   # monotonic time of the last reset we caused (RTS pulse or `reboot`)
         self.fails = 0
         self.checks = 0
         self.unsolicited = []  # JSON lines nobody waited for
@@ -77,7 +100,7 @@ class Smoke:
                     if len(raw) + 1 > 512:
                         self.stray.append("line > 512 bytes: %r" % text[:60])
                     msgs.append((t, obj))
-                elif ROM_BANNER.match(text.strip()) or any(ord(c) > 127 for c in text):
+                elif is_rom_banner(text.strip(), None if self.reset_at is None else time.monotonic() - self.reset_at):
                     self.banner.append(text)
                 else:
                     self.stray.append(text)
@@ -85,11 +108,13 @@ class Smoke:
                 break
         return msgs
 
-    def cmd(self, obj, wait=0.5, evt=None):
+    def cmd(self, obj, wait=0.5, evt=None, resets=False):
         raw = obj if isinstance(obj, (bytes, bytearray)) else (json.dumps(obj, separators=(",", ":")) + "\n").encode()
         self._pump()
         self.buf = b""
         t0 = time.monotonic()
+        if resets:
+            self.reset_at = t0
         self.ser.write(raw)
         self.ser.flush()
         msgs = self.read_msgs(wait, stop=(lambda m: any(x[1].get("evt") == evt for x in m)) if evt else (lambda m: len(m) >= 1))
@@ -100,6 +125,7 @@ class Smoke:
         self.buf = b""
         self.ser.dtr = False
         self.ser.rts = True
+        self.reset_at = time.monotonic()
         time.sleep(0.1)
         self.ser.rts = False
 
@@ -226,7 +252,7 @@ def run(a):
     original = (first(s.cmd({"cmd": "info"}, 1.0, evt="info"), "info")[1] or {}).get("id", "")
     t, idm = first(s.cmd({"cmd": "set_id", "id": a.id, "rid": 9}, 1.0, evt="id"), "id")
     s.check(idm is not None and idm.get("id") == a.id and idm.get("rid") == 9, "set_id -> id reply", idm)
-    r = s.cmd({"cmd": "reboot", "rid": 10}, 1.0, evt="rebooting")
+    r = s.cmd({"cmd": "reboot", "rid": 10}, 1.0, evt="rebooting", resets=True)
     t, rb = first(r, "rebooting")
     s.check(rb is not None and rb.get("rid") == 10, "reboot -> rebooting", rb)
     if a.reset == "dtr" or a.reboot_hello:
@@ -244,9 +270,12 @@ def run(a):
 
     # ---------------------------------------------------------------- stray output
     s.read_msgs(0.5)
-    s.check(not s.stray, "no line other than JSON objects (ROM banner excepted)", s.stray[:5])
+    s.check(not s.stray, "no line other than JSON objects (genuine ROM banner within %.0f s of a reset excepted)" % BANNER_WINDOW_S,
+            s.stray[:5])
     if s.banner:
         print("INFO ROM banner lines seen (allowed): %d" % len(s.banner))
+        for line in s.banner:
+            print("INFO   banner: %s" % line)
     print("\n%d checks, %d failures" % (s.checks, s.fails))
     return 1 if s.fails else 0
 

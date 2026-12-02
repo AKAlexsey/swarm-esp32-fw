@@ -35,7 +35,7 @@ The first `pio run` downloads the toolchain and ESP-IDF into `~/.platformio` (ab
 
 ```bash
 .venv/bin/pio run            # or: make build   -> .pio/build/esp32dev/firmware.bin
-make test                    # host unit tests, 500+ checks, ~3 s, no ESP-IDF needed
+make test                    # host unit tests (incl. ota_backend.c against fake ESP-IDF headers), ~3 s
 make sim-check               # tools/smoke.py + tools/ota_send.py (all fault modes) against the host simulator
 make package                 # dist/{firmware.bin,firmware-merged.bin,VERSION,SHA256SUMS}
 ```
@@ -117,6 +117,11 @@ ESPTOOL=~/.platformio/packages/tool-esptoolpy/esptool.py     # ships with Platfo
 .venv/bin/python tools/ota_send.py --port $PORT --image ... --fault corrupt|bad-crc|dup|skip|abort
 .venv/bin/python tools/ota_send.py --port $PORT --image ... --no-confirm        # expects rollback ~30 s later
 ```
+**Re-flashing over USB: erase first.** After an OTA the boot slot in `otadata` may be `ota_1`. A later USB upload of the
+app into `ota_0` without erasing leaves `otadata` pointing at `ota_1`, so the OLD image boots and the new one never
+runs. Always `pio run -t erase --upload-port $PORT` (or at least erase `otadata`/the whole flash) before a USB upload,
+and flash the merged image or `pio run -t upload` right after the erase.
+
 To test OTA you need a second image with a different `fw`: commit a trivial change and rebuild, or build the same
 tree once clean and once dirty. Pull-the-cable-during-OTA is a manual test (spec acceptance d).
 

@@ -14,7 +14,7 @@ head -c 300000 /dev/urandom > "$TMP/image.bin"
 
 start_sim() {
     stop_sim
-    $SIM --deadline-ms "${1:-30000}" > "$TMP/sim.out" 2> "$TMP/sim.err" &
+    $SIM --deadline-ms "${1:-30000}" "${@:2}" > "$TMP/sim.out" 2> "$TMP/sim.err" &
     SIMPID=$!
     for _ in $(seq 50); do grep -q '^PTY ' "$TMP/sim.out" && break; sleep 0.1; done
     PORT=$(sed -n 's/^PTY //p' "$TMP/sim.out")
@@ -24,6 +24,14 @@ fail=0
 run() { local name=$1; shift; if "$@" > "$TMP/out.txt" 2>&1; then echo "PASS  $name"; else echo "FAIL  $name"; sed 's/^/      /' "$TMP/out.txt" | tail -25; fail=1; fi; }
 
 start_sim; run "smoke (all section-4 messages, set_id + reboot)" $PY tools/smoke.py --port "$PORT" --reset none --reboot-hello
+# the stray-output rule: genuine ROM lines right after a reset pass, an injected log line must fail the run
+start_sim 30000 --rom-banner; run "smoke accepts the ROM banner right after a reboot" $PY tools/smoke.py --port "$PORT" --reset none --reboot-hello
+start_sim 30000 --stray "E (123) wifi: injected log line"
+run_must_fail() { local name=$1; shift; if "$@" > "$TMP/out.txt" 2>&1; then echo "FAIL  $name (smoke passed but must fail)"; fail=1;
+                  elif grep -q "FAIL no line other than JSON objects.*injected log line" "$TMP/out.txt"; then echo "PASS  $name"; grep -m1 'FAIL no line' "$TMP/out.txt" | sed 's/^/      /';
+                  else echo "FAIL  $name (failed for another reason)"; tail -8 "$TMP/out.txt" | sed 's/^/      /'; fail=1; fi; }
+run_must_fail "smoke FAILS on an injected log line" $PY tools/smoke.py --port "$PORT" --reset none --reboot-hello
+run "smoke banner classifier (unit tests)" $PY test/test_smoke_banner.py
 for f in none dup skip bad-crc; do
     start_sim; run "ota_send --fault $f @460800 chunk 1024" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --baud 460800 --chunk 1024 --fault $f
 done

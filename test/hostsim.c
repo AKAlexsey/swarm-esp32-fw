@@ -2,7 +2,10 @@
  * slots, NVS id, pending-verify and the 30 s rollback. It lets tools/smoke.py and tools/ota_send.py be exercised
  * on the laptop without any serial hardware. Not part of the firmware.
  *
- *   build/hostsim [--deadline-ms N]     prints "PTY /dev/pts/N" on stdout, then serves until killed
+ *   build/hostsim [--deadline-ms N] [--rom-banner] [--stray TEXT]
+ *                                       prints "PTY /dev/pts/N" on stdout, then serves until killed
+ *   --rom-banner   print the ROM boot lines before `hello` on every reboot (not on the first boot: no client yet)
+ *   --stray TEXT   print TEXT + newline once, ~1 s after start (an injected log line: smoke.py must FAIL on it)
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -43,6 +46,9 @@ typedef struct {
     int      next_slot;                  /* slot selected by set_boot_partition, -1 none */
     const char *reset;
     uint32_t baud;
+    bool     rom_banner;
+    const char *stray;
+    bool     stray_sent;
 } sim_t;
 
 static sim_t G;
@@ -133,6 +139,13 @@ static void boot(void)
     G.boots++;
     G.baud = 115200;
     G.open = false;
+    if (G.rom_banner && G.boots > 1) {
+        static const char b[] =
+            "\r\nets Jun  8 2016 00:22:57\r\n\r\nrst:0xc (SW_CPU_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)\r\n"
+            "configsip: 0, SPIWP:0xee\r\nclk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00\r\n"
+            "mode:DIO, clock div:2\r\nload:0x3fff0030,len:7176\r\nho 0 tail 12 room 4\r\nentry 0x400805f8\r\n";
+        h_tx(NULL, (const uint8_t *)b, sizeof b - 1);
+    }
     sw_session_init(&S, &HAL, NULL);
     sw_session_send_hello(&S);
     fprintf(stderr, "[sim] boot #%d slot ota_%d pending=%d reset=%s\n", G.boots, G.running, G.pending, G.reset);
@@ -157,8 +170,10 @@ static void do_reboot(bool via_rollback)
 int main(int argc, char **argv)
 {
     G.deadline_ms = 30000;
-    for (int i = 1; i + 1 < argc; i++) {
-        if (strcmp(argv[i], "--deadline-ms") == 0) G.deadline_ms = (uint32_t)atoi(argv[i + 1]);
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--deadline-ms") == 0 && i + 1 < argc) G.deadline_ms = (uint32_t)atoi(argv[i + 1]);
+        if (strcmp(argv[i], "--rom-banner") == 0) G.rom_banner = true;
+        if (strcmp(argv[i], "--stray") == 0 && i + 1 < argc) G.stray = argv[i + 1];
     }
     for (int i = 0; i < 2; i++) G.slot_data[i] = calloc(1, SLOT_SIZE);
     G.next_slot = -1;
@@ -185,6 +200,11 @@ int main(int argc, char **argv)
             if (n > 0) sw_session_feed(&S, buf, (size_t)n);
         }
         sw_session_tick(&S);
+        if (G.stray && !G.stray_sent && G.boots == 1 && now_ms(NULL) > 1000) {
+            G.stray_sent = true;
+            h_tx(NULL, (const uint8_t *)G.stray, strlen(G.stray));
+            h_tx(NULL, (const uint8_t *)"\r\n", 2);
+        }
         if (G.want_reboot) {
             G.want_reboot = false;
             usleep(150000);                              /* ROM + bootloader time */

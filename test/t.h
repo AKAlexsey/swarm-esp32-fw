@@ -18,4 +18,6 @@ void test_lp(void);
 void test_mj_cmd(void);
 void test_fmt(void);
 void test_otl(void);
+void test_nvs_policy(void);
 void test_session(void);
+void test_ota_backend(void);
