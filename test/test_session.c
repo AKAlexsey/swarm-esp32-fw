@@ -466,6 +466,73 @@ static void ota_abort_timeout_reboot(void)
     CHECK_STR(line_n(0), "{\"evt\":\"ota_ack\",\"seq\":0}");
 }
 
+/* Random streams through the whole session (both modes): no crash / sanitizer report, and every byte the device
+ * transmits is one well-formed `{"evt":...}` line of at most 512 bytes. */
+static void fuzz_session(void)
+{
+    static const char *cmds[] = {
+        "{\"cmd\":\"ping\"}", "{\"cmd\":\"info\",\"rid\":5}", "{\"cmd\":\"set_id\",\"id\":\"X_1\"}",
+        "{\"cmd\":\"ota_end\"}", "{\"cmd\":\"ota_abort\"}", "{\"cmd\":\"ota_confirm\"}", "{\"cmd\":\"nope\"}",
+        "{\"cmd\":\"ota_begin\",\"size\":700,\"sha256\":\"%s\",\"baud\":460800,\"chunk\":256}", "{", "[]", "{\"cmd\":5}",
+    };
+    srand(12345);
+    make_image(1000);
+    int lines_seen = 0;
+    for (int round = 0; round < 400; round++) {
+        reset();
+        for (int step = 0; step < 60; step++) {
+            uint8_t chunk[600];
+            size_t n = 0;
+            switch (rand() % 6) {
+            case 0: {                                           /* a command line */
+                char l[400];
+                snprintf(l, sizeof l, cmds[rand() % (sizeof cmds / sizeof cmds[0])], IMG_SHA);
+                n = (size_t)snprintf((char *)chunk, sizeof chunk, "%s\n", l);
+                break;
+            }
+            case 1: {                                           /* a (possibly wrong) frame */
+                uint32_t seq = (uint32_t)(rand() % 6);
+                uint16_t len = (uint16_t)(1 + rand() % 256);
+                n = mk_frame(chunk, seq, IMG, len);
+                if (rand() % 4 == 0) chunk[rand() % n] ^= (uint8_t)(1 + rand() % 255);
+                break;
+            }
+            case 2: n = (size_t)(1 + rand() % 500); for (size_t i = 0; i < n; i++) chunk[i] = (uint8_t)rand(); break;
+            case 3: n = (size_t)(1 + rand() % 500); for (size_t i = 0; i < n; i++) chunk[i] = (uint8_t)(0x20 + rand() % 95); break;
+            case 4: chunk[0] = 0xA5; n = 1 + (size_t)(rand() % 12); for (size_t i = 1; i < n; i++) chunk[i] = (uint8_t)rand(); break;
+            default: chunk[0] = '\n'; n = 1; F.now += (uint32_t)(rand() % 400); sw_session_tick(&S); break;
+            }
+            if (rand() % 3 == 0) {                              /* split the chunk */
+                size_t cut = n ? (size_t)rand() % n : 0;
+                put(chunk, cut); F.now += (uint32_t)(rand() % 300); put(chunk + cut, n - cut);
+            } else {
+                put(chunk, n);
+            }
+            if (rand() % 50 == 0) { F.now += 11000; sw_session_tick(&S); }
+            F.rebooted = false;
+            if (F.txn) {
+                size_t pos = 0;
+                while (pos < F.txn) {
+                    char *nl = memchr(F.tx + pos, '\n', F.txn - pos);
+                    CHECK(nl != NULL);
+                    if (!nl) break;
+                    size_t ll = (size_t)(nl - (F.tx + pos)) + 1;
+                    CHECK(ll <= 512);
+                    sw_mj_doc_t d;
+                    CHECK_INT(sw_mj_parse(&d, F.tx + pos, ll - 1), SW_MJ_OK);
+                    CHECK(sw_mj_find(&d, "evt") != NULL);
+                    pos += ll;
+                    lines_seen++;
+                }
+                clear_out();
+            }
+            F.log[0] = 0;
+            if (F.commits || F.aborts > 1000) { F.commits = 0; }
+        }
+    }
+    CHECK(lines_seen > 1000);
+}
+
 void test_session(void)
 {
     basic();
@@ -479,4 +546,5 @@ void test_session(void)
     ota_faults();
     ota_begin_errors();
     ota_abort_timeout_reboot();
+    fuzz_session();
 }
