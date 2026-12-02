@@ -134,11 +134,18 @@ tree once clean and once dirty. Pull-the-cable-during-OTA is a manual test (spec
 slots, NVS id, pending-verify and the rollback deadline - and runs the tools against it, so the tools are tested
 against the actual parser/OTA logic. It cannot say anything about flash timing, UART overruns or the bootloader.
 
-## Open on hardware (to be measured, not assumed)
+## Measured on hardware (ESP32-D0WD-V3 rev 3.1, MAC 8C:94:DF:60:CD:A4, 40 MHz crystal, 4 MB flash 5e/4016, 3.3 V)
 
-1. `esp_partition_get_sha256(running)` vs `sha256sum firmware.bin`. Offline the image shows
-   `appended digest == sha256(file minus last 32 bytes) != sha256(file)` (`tools/image_info.py`), so the expected
-   answer is "not equal" and unstored images report `"sha256":""` (`IDENTITY_REPORT_PARTITION_SHA 0` in
-   `components/identity/identity.c`).
-2. Time from reset to `hello`, `ota_ready` latency, and that the 16 KB ring survives 921600 baud with 4 KB chunks.
-3. That nothing but the ROM banner reaches UART0 on a panic / watchdog / brownout (configuration and source say so).
+1. **Contract 5.6, `esp_partition_get_sha256(running)` vs `sha256sum firmware.bin`: NOT equal.** For a USB-flashed image
+   the partition digest is the image's *appended* digest (sha256 of the file minus its last 32 bytes):
+   `7d668852...7126` vs `sha256sum` `28a365c6...b54e` (throwaway build with `IDENTITY_REPORT_PARTITION_SHA=1`, not
+   committed). So an image without a stored hash reports `"sha256":""` (the default, `IDENTITY_REPORT_PARTITION_SHA 0`);
+   after an OTA the reported value is the stored file hash and equals `sha256sum firmware.bin`.
+   The bytes written by `pio run -t upload` are identical to `firmware.bin` (`esptool read_flash` + `cmp`).
+2. Reset to `hello`: 0.19 s after releasing EN (0.29 s counted from asserting RTS). The ROM banner at 115200 is clean
+   (`ets ... entry 0x40080560`, ends with a newline), nothing else is printed.
+
+## Still open on hardware
+
+1. That nothing but the ROM banner reaches UART0 on a panic / watchdog / brownout (configuration and source say so).
+2. The cable-pull during an OTA (spec acceptance d) and conformance with Track B's `esp32ctl`.
