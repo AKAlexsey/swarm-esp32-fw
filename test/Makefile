@@ -26,3 +26,11 @@ test: build/run_tests
 
 clean:
 	rm -rf build
+
+# Host simulator (real session code behind a pty) for exercising tools/smoke.py and tools/ota_send.py.
+build/hostsim: hostsim.c sha256.c $(LIBOBJ) $(HDRS)
+	@mkdir -p build
+	$(CC) $(TESTFLAGS) hostsim.c sha256.c $(LIBOBJ) -o $@ $(SAN)
+
+.PHONY: hostsim
+hostsim: build/hostsim
