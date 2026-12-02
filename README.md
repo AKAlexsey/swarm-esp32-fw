@@ -111,7 +111,7 @@ ESPTOOL=~/.platformio/packages/tool-esptoolpy/esptool.py     # ships with Platfo
 .venv/bin/python $ESPTOOL --port $PORT flash_id              # report the flash size (expect 4MB)
 .venv/bin/pio run -t erase --upload-port $PORT               # erase once
 .venv/bin/pio run -t upload --upload-port $PORT              # bootloader + partitions + app, otadata/nvs left blank
-# or: .venv/bin/python $ESPTOOL --port $PORT write_flash 0x1000 dist/firmware-merged.bin   (also blanks nvs/otadata)
+# or: .venv/bin/python $ESPTOOL --port $PORT write_flash 0x0 dist/firmware-merged.bin   (also blanks nvs/otadata)
 .venv/bin/python tools/smoke.py --port $PORT                 # C1: hello timing, every section-4 message, set_id persistence
 .venv/bin/python tools/ota_send.py --port $PORT --image .pio/build/esp32dev/firmware.bin --baud 460800   # C2 self-test
 .venv/bin/python tools/ota_send.py --port $PORT --image ... --fault corrupt|bad-crc|dup|skip|abort

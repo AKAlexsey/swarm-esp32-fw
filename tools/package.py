@@ -2,7 +2,7 @@
 """Package a finished build into dist/ (or --out DIR), ready to be published to swarm-coord/firmware/esp32/.
 
 Writes:   firmware.bin          app image (what ota_begin sends; 0x10000 slot)
-          firmware-merged.bin   bootloader@0x1000 + partitions@0x8000 + app@0x10000 (first USB flash, esptool write_flash 0x1000)
+          firmware-merged.bin   bootloader@0x1000 + partitions@0x8000 + app@0x10000, padded from 0x0 (first USB flash: write_flash 0x0)
           VERSION               the `fw` string read OUT OF THE IMAGE (esp_app_desc.version)
           SHA256SUMS            `sha256sum -c` compatible
 It only reads .pio/build/<env>/ ; it never touches a serial port and never publishes anything.
