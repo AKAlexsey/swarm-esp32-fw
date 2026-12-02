@@ -7,6 +7,8 @@
     ota_send.py ... --fault dup            # re-send an already ACKed frame -> ACK again, image still correct
     ota_send.py ... --fault skip           # send seq+1 first -> NAK seq expect=seq, still succeeds
     ota_send.py ... --fault abort          # ota_abort half way -> ota_aborted, old firmware keeps running
+    ota_send.py ... --fault silence        # ota_begin, then no byte: device aborts after 10 s, drops to 115200 and
+                                           #   only then sends ota_error timeout (contract 5.5)
     ota_send.py ... --no-confirm           # do not confirm -> expect rollback to the old image after ~30 s
 
 Exit code 0 only if the device behaved as the chosen scenario expects. There is no default port on purpose.
@@ -131,7 +133,8 @@ def run(a):
     if not ready or ready.get("evt") != "ota_ready":
         log("FAIL: ota_begin -> %s" % ready)
         return 1
-    log("ota_ready after %.0f ms (contract: <= 2000)" % ((time.monotonic() - t_begin) * 1000))
+    t_ready = time.monotonic()
+    log("ota_ready after %.0f ms (contract: <= 2000)" % ((t_ready - t_begin) * 1000))
     baud, chunk = ready["baud"], ready["chunk"]
     if baud not in BAUDS or baud > a.baud or chunk > a.chunk:
         log("FAIL: device answered baud=%s chunk=%s outside the request" % (baud, chunk))
@@ -140,6 +143,8 @@ def run(a):
     time.sleep(0.1)
     link.drain(0.05)
 
+    if a.fault == "silence":
+        return finish_silence(link, before, t_ready)
     chunks = [image[i:i + chunk] for i in range(0, len(image), chunk)]
     mid = len(chunks) // 2
     bad_crc_done = dup_done = skip_done = False
@@ -267,13 +272,31 @@ def finish_abort(link, before):
     return 0 if same else 1
 
 
+def finish_silence(link, before, t_ready):
+    """No frame at all. The device must give up after 10 s of silence and report `ota_error timeout` AT 115200
+    (it drops the baud first). The host therefore switches to 115200 at ~9.5 s and listens there: an error sent at
+    the transfer baud would arrive as garbage and fail this check."""
+    log("fault silence: sending nothing for 9.5 s at the transfer baud")
+    time.sleep(9.5)
+    link.baud(115200)
+    m = link.wait_evt({"ota_error"}, 4.0)
+    t = time.monotonic() - t_ready
+    log("ota_error after %.2f s of silence: %s" % (t, m))
+    ok = bool(m) and m.get("reason") == "timeout" and 9.9 <= t <= 12.5
+    link.drain(0.1)
+    after = device_info(link)
+    same = bool(after) and after.get("fw") == before.get("fw") and after.get("partition") == before.get("partition")
+    log("RESULT %s (timeout at 115200: %s, old firmware still running: %s)" % ("PASS" if ok and same else "FAIL", ok, same))
+    return 0 if ok and same else 1
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", required=True, help="serial device (no default: pick it deliberately)")
     ap.add_argument("--image", required=True)
     ap.add_argument("--baud", type=int, default=460800)
     ap.add_argument("--chunk", type=int, default=1024)
-    ap.add_argument("--fault", choices=["none", "corrupt", "bad-crc", "dup", "skip", "abort"], default="none")
+    ap.add_argument("--fault", choices=["none", "corrupt", "bad-crc", "dup", "skip", "abort", "silence"], default="none")
     ap.add_argument("--no-confirm", action="store_true")
     ap.add_argument("--rollback-wait", type=float, default=45.0, help="seconds to wait for the rollback hello")
     return run(ap.parse_args())

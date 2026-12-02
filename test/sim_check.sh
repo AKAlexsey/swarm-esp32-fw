@@ -39,5 +39,6 @@ start_sim; run "ota_send good @921600 chunk 4096" $PY tools/ota_send.py --port "
 start_sim; run "ota_send good @115200 chunk 256 (no baud switch)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --baud 115200 --chunk 256
 start_sim; run "ota_send --fault corrupt (sha256 reject, old fw keeps running)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --fault corrupt
 start_sim; run "ota_send --fault abort (mid-transfer)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --fault abort
+start_sim; run "ota_send --fault silence (10 s timeout, error sent at 115200)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --fault silence
 start_sim 4000; run "ota_send --no-confirm (rollback after the deadline)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --no-confirm --rollback-wait 8
 exit $fail

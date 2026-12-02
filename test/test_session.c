@@ -424,7 +424,7 @@ static void ota_abort_timeout_reboot(void)
     CHECK_STR(F.log, "abort;tx;drain;baud:115200;");
     expect_back_to_normal("abort");
 
-    /* 10 s of silence: abort, 115200, ota_error timeout */
+    /* 10 s of silence: abort, drop to 115200, THEN ota_error timeout (contract 5.5) */
     reset(); make_image(1000);
     begin(1000, 460800, 256, IMG_SHA, "");
     frame(0, 0, 256);
@@ -433,8 +433,18 @@ static void ota_abort_timeout_reboot(void)
     CHECK(sw_session_ota_active(&S)); CHECK_INT(nlines(), 0);
     F.now += 2; sw_session_tick(&S);                         /* 10001 ms since the last byte */
     CHECK_STR(line_n(0), "{\"evt\":\"ota_error\",\"reason\":\"timeout\"}");
-    CHECK_STR(F.log, "abort;tx;drain;baud:115200;");
+    CHECK_STR(F.log, "abort;drain;baud:115200;tx;drain;");   /* the error leaves AFTER the baud change */
     expect_back_to_normal("timeout");
+
+    /* ... also when the transfer runs at 115200 already (no baud change at all) */
+    reset(); make_image(1000);
+    begin(1000, 115200, 256, IMG_SHA, "");
+    frame(0, 0, 256);
+    clear_out();
+    F.now += 10001; sw_session_tick(&S);
+    CHECK_STR(line_n(0), "{\"evt\":\"ota_error\",\"reason\":\"timeout\"}");
+    CHECK_STR(F.log, "abort;drain;tx;drain;");
+    expect_back_to_normal("timeout115200");
 
     /* any byte restarts the 10 s silence window */
     reset(); make_image(1000);

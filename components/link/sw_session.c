@@ -31,6 +31,23 @@ static void ota_fail(sw_session_t *s, const char *reason, int64_t rid)
     ota_leave_link(s);
 }
 
+/* Contract 5.5: after 10 s of silence the ESP32 aborts by itself, DROPS BACK TO 115200 and only then sends
+ * ota_error timeout (the Pi may already have given up on the transfer baud). Unlike ota_fail(), which answers at
+ * the current baud first. */
+static void ota_timeout(sw_session_t *s)
+{
+    s->hal->ota_abort(s->hctx);
+    s->ota_active = false;
+    s->hal->tx_drain(s->hctx);
+    if (s->cur_baud != SW_BAUD_DEFAULT) {
+        s->hal->set_baud(s->hctx, SW_BAUD_DEFAULT);
+        s->cur_baud = SW_BAUD_DEFAULT;
+    }
+    sw_lp_set_normal(&s->lp);
+    send_line(s, sw_fmt_ota_error(s->out, sizeof s->out, "timeout", -1));
+    s->hal->tx_drain(s->hctx);
+}
+
 static void send_error(sw_session_t *s, const sw_perr_t *e)
 {
     send_line(s, sw_fmt_error(s->out, sizeof s->out, sw_perr_reason(e->kind), e->has_cmd ? e->cmd : NULL,
@@ -268,7 +285,7 @@ void sw_session_feed(sw_session_t *s, const uint8_t *data, size_t n)
 void sw_session_tick(sw_session_t *s)
 {
     if (s->ota_active && (uint32_t)(s->hal->now_ms(s->hctx) - s->last_rx_ms) > SW_OTA_SILENCE_MS) {
-        ota_fail(s, "timeout", -1);
+        ota_timeout(s);
     }
 }
 

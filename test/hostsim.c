@@ -5,7 +5,7 @@
  *   build/hostsim [--deadline-ms N] [--rom-banner] [--stray TEXT]
  *                                       prints "PTY /dev/pts/N" on stdout, then serves until killed
  *   --rom-banner   print the ROM boot lines before `hello` on every reboot (not on the first boot: no client yet)
- *   --stray TEXT   print TEXT + newline once, ~1 s after start (an injected log line: smoke.py must FAIL on it)
+ *   --stray TEXT   print TEXT + newline every 250 ms from 0.5 s after start (an injected log line: smoke.py must FAIL)
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -48,7 +48,7 @@ typedef struct {
     uint32_t baud;
     bool     rom_banner;
     const char *stray;
-    bool     stray_sent;
+    uint32_t stray_next_ms;
 } sim_t;
 
 static sim_t G;
@@ -170,6 +170,7 @@ static void do_reboot(bool via_rollback)
 int main(int argc, char **argv)
 {
     G.deadline_ms = 30000;
+    G.stray_next_ms = 500;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--deadline-ms") == 0 && i + 1 < argc) G.deadline_ms = (uint32_t)atoi(argv[i + 1]);
         if (strcmp(argv[i], "--rom-banner") == 0) G.rom_banner = true;
@@ -200,8 +201,8 @@ int main(int argc, char **argv)
             if (n > 0) sw_session_feed(&S, buf, (size_t)n);
         }
         sw_session_tick(&S);
-        if (G.stray && !G.stray_sent && G.boots == 1 && now_ms(NULL) > 1000) {
-            G.stray_sent = true;
+        if (G.stray && G.boots == 1 && now_ms(NULL) > G.stray_next_ms) {
+            G.stray_next_ms = now_ms(NULL) + 250;
             h_tx(NULL, (const uint8_t *)G.stray, strlen(G.stray));
             h_tx(NULL, (const uint8_t *)"\r\n", 2);
         }
