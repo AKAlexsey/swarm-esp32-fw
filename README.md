@@ -100,33 +100,60 @@ Check any image with `python3 tools/image_info.py .pio/build/esp32dev/firmware.b
 | `reboot` during an OTA | the OTA is aborted first, then `rebooting` |
 | Invalid UTF-8, `\u0000`, lone surrogate in a JSON string | `bad_json` |
 
-## Hardware procedure (NOT run yet)
+## Hardware procedure (run once on the laptop ESP32; repeat it exactly like this)
 
 **Stop and get the user's confirmation first** that the ESP32 is disconnected from the Pi harness (VIN, TX/RX, EN, GND)
-and powered only from the laptop USB (coordination section 7). Always pass the port explicitly; no tool has a default.
-`PORT=/dev/ttyUSB0` below is a placeholder for the port the user has confirmed.
+and powered only from the laptop USB (coordination section 7), and that nothing else holds the port
+(`fuser /dev/ttyUSB0` prints nothing; no Arduino IDE / serial monitor). Always pass the port explicitly; no tool has a
+default. `PORT=/dev/ttyUSB0` below is the port the user confirmed.
 
 ```bash
 ESPTOOL=~/.platformio/packages/tool-esptoolpy/esptool.py     # ships with PlatformIO (esptool v4: flash_id)
-.venv/bin/python $ESPTOOL --port $PORT flash_id              # report the flash size (expect 4MB)
+.venv/bin/python $ESPTOOL --port $PORT flash_id              # chip, MAC, flash size (expect ESP32, 4MB) - stop if not
 .venv/bin/pio run -t erase --upload-port $PORT               # erase once
-.venv/bin/pio run -t upload --upload-port $PORT              # bootloader + partitions + app, otadata/nvs left blank
+.venv/bin/pio run -t upload --upload-port $PORT              # bootloader + partitions + blank otadata + app
 # or: .venv/bin/python $ESPTOOL --port $PORT write_flash 0x0 dist/firmware-merged.bin   (also blanks nvs/otadata)
 .venv/bin/python tools/smoke.py --port $PORT                 # C1: hello timing, every section-4 message, set_id persistence
-.venv/bin/python tools/ota_send.py --port $PORT --image .pio/build/esp32dev/firmware.bin --baud 460800   # C2 self-test
-.venv/bin/python tools/ota_send.py --port $PORT --image ... --fault corrupt|bad-crc|dup|skip|abort
+.venv/bin/python tools/devinfo.py --port $PORT               # one-screen status: which image runs (fw, partition, ota_pending)
+.venv/bin/python tools/ota_send.py --port $PORT --image <other>.bin --baud 460800          # C2 self-test (confirms)
+.venv/bin/python tools/ota_send.py --port $PORT --image ... --baud 921600 --chunk 4096
+.venv/bin/python tools/ota_send.py --port $PORT --image ... --fault corrupt|bad-crc|dup|skip|abort|silence
 .venv/bin/python tools/ota_send.py --port $PORT --image ... --no-confirm        # expects rollback ~30 s later
 ```
-**Re-flashing over USB: erase first.** After an OTA the boot slot in `otadata` may be `ota_1`. A later USB upload of the
-app into `ota_0` without erasing leaves `otadata` pointing at `ota_1`, so the OLD image boots and the new one never
-runs. Always `pio run -t erase --upload-port $PORT` (or at least erase `otadata`/the whole flash) before a USB upload,
-and flash the merged image or `pio run -t upload` right after the erase.
+**Re-flashing over USB: erase otadata first.** After an OTA the boot slot in `otadata` is usually `ota_1`. An app-only
+USB write into `ota_0` (`esptool write_flash 0x10000 ...`) leaves `otadata` pointing at `ota_1`, so the OLD image
+keeps booting and the new one never runs (checked on hardware: wrote `cd46ef2` to `ota_0`, `hello` still said
+`fc57e91` / `ota_1`; `esptool erase_region 0xd000 0x2000` fixed it). `pio run -t upload` and the merged image rewrite
+`otadata` blank themselves; for anything else erase `otadata` (or run `pio run -t erase`) first.
 
-To test OTA you need a second image with a different `fw`: commit a trivial change and rebuild, or build the same
-tree once clean and once dirty. Pull-the-cable-during-OTA is a manual test (spec acceptance d).
+To test OTA you need a second image with a different `fw`: commit a trivial change and rebuild (keep the `firmware.bin`
+of each).
+
+**The USB-serial chip resets the board every time a port is opened** (DTR/RTS pulse EN, also when the tool sets both
+lines low). Consequences: every tool run starts with a fresh boot (`uptime_ms` about 270 ms in the first `info`), and
+**an unconfirmed OTA image is rolled back by any reset**: closing and re-opening the port between `hello` and
+`ota_confirm` (or `reboot`, or an EN pulse) boots the old image again (measured, see below). Keep one process
+connected from `ota_ok` to `ota_confirmed`, as `ota_send.py` does. On the Pi the reset is GPIO23, not the port open.
 
 `smoke.py` resets the board through RTS/DTR (RTS=EN, DTR=GPIO0 kept high) the way the DOIT USB-serial circuit expects;
-`--reset none` skips that (simulator, or a board that must not be reset).
+`--reset none` skips that (simulator, or a board that must not be reset). Only genuine ROM boot lines within 1 s after
+a reset it caused count as banner, anything else on UART0 that is not a JSON object fails the run.
+
+### Cable-pull test (spec acceptance d) - manual, needs a person at the board
+
+Needs two images with different `fw` (X running, Y to be sent) and the ESP32 on laptop USB only.
+```bash
+PORT=/dev/ttyUSB0
+.venv/bin/python tools/devinfo.py --port $PORT            # note fw / partition of the running image X
+.venv/bin/python tools/ota_send.py --port $PORT --image Y.bin --baud 460800 | grep -E "ota_ack\",\"seq\":(8|9)[0-9]"
+# the transfer takes ~13 s and prints one ota_ack per frame (190 frames); when seq 90..100 scrolls by, PULL THE USB CABLE.
+# Wait 5 s, plug it back in, then:
+.venv/bin/python tools/devinfo.py --port $PORT            # expect: fw/partition of X, ota_pending=False, reset=poweron
+.venv/bin/python tools/ota_send.py --port $PORT --image Y.bin --baud 460800   # and a complete OTA must still work
+```
+Pass: after the re-plug the device boots X (`hello.fw`/`partition` unchanged, `ota_pending` false), `info` answers,
+and the full OTA afterwards ends with `RESULT PASS`. Expected mechanism: `otadata` is only switched in
+`ota_be_commit` after the whole image was validated, so a cut transfer never changes the boot slot.
 
 ### Host-only checks (no hardware at all)
 
@@ -143,9 +170,20 @@ against the actual parser/OTA logic. It cannot say anything about flash timing, 
    after an OTA the reported value is the stored file hash and equals `sha256sum firmware.bin`.
    The bytes written by `pio run -t upload` are identical to `firmware.bin` (`esptool read_flash` + `cmp`).
 2. Reset to `hello`: 0.19 s after releasing EN (0.29 s counted from asserting RTS). The ROM banner at 115200 is clean
-   (`ets ... entry 0x40080560`, ends with a newline), nothing else is printed.
+   (`ets ... entry 0x40080560`, ends with a newline, no glue to `hello`), nothing else is printed. `smoke.py`: 68 checks,
+   0 failures.
+3. OTA (1 KB chunks at 460800: 190 frames, about 57 ms each, 12.8 s from `ota_begin` to `ota_end`; 4 KB chunks at
+   921600: 6.4 s; no NAK or retry in either). `ota_ready` 49-89 ms after `ota_begin`; `ota_ok` 0.22 s after `ota_end`;
+   `hello` 0.22 s after `ota_ok`; `ota_confirmed` 60 ms after `ota_confirm`. A confirmed OTA takes 13.8 s (460800) or 7.5 s
+   (921600) in total, including the final `info`.
+4. Rollback: an unconfirmed image is rolled back 30.0 s after its `hello` (30.2 s after the reset), also as the very
+   first OTA on blank otadata (the bootloader wrote `otadata[0]=ota_0` VALID on first boot, so a previous image exists).
+   Any reset of an unconfirmed image (reboot command or EN pulse) rolls back at once; `hello` then shows the old
+   `partition`, `ota_pending:false`, `reset` = `sw` / `poweron`.
+5. Reset reasons seen: `poweron` (EN pulse), `sw` (reboot command, OTA, rollback).
 
 ## Still open on hardware
 
-1. That nothing but the ROM banner reaches UART0 on a panic / watchdog / brownout (configuration and source say so).
-2. The cable-pull during an OTA (spec acceptance d) and conformance with Track B's `esp32ctl`.
+1. That nothing but the ROM banner reaches UART0 on a panic / watchdog / brownout (configuration and source say so; no
+   safe way to provoke it with this firmware).
+2. The cable-pull during an OTA (spec acceptance d, procedure above) and conformance with Track B's `esp32ctl`.
