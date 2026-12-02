@@ -1,0 +1,35 @@
+# swarm-esp32-fw: committed defaults. The generated sdkconfig.<env> is gitignored; delete it (or run
+# `pio run -t fullclean` + rm sdkconfig.esp32dev) after editing this file so the new defaults are applied.
+
+# --- flash / partitions (4 MB DOIT DevKit V1, two OTA slots, no factory app) ---
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
+CONFIG_PARTITION_TABLE_OFFSET=0x8000
+
+# --- OTA rollback (contract 5.6) ---
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# --- UART0 belongs to the protocol: nothing but contract messages (and the ROM banner) may appear there ---
+CONFIG_ESP_CONSOLE_NONE=y
+CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y
+CONFIG_LOG_DEFAULT_LEVEL_NONE=y
+CONFIG_LOG_MAXIMUM_EQUALS_DEFAULT=y
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
+
+# --- a panic or watchdog must reboot silently (no text on UART0, no halt) ---
+CONFIG_ESP_SYSTEM_PANIC_SILENT_REBOOT=y
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_INT_WDT=y
+
+# --- UART RX must survive flash writes ---
+CONFIG_UART_ISR_IN_IRAM=y
+CONFIG_FREERTOS_HZ=1000
+
+# --- 30 s rollback runs in the esp_timer task: give it room for the otadata write ---
+CONFIG_ESP_TIMER_TASK_STACK_SIZE=4096
+
+# --- same sources -> same image (the dist/ artifacts are compared by hash) ---
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+CONFIG_COMPILER_OPTIMIZATION_PERF=y

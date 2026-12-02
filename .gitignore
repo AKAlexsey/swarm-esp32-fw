@@ -1,0 +1,15 @@
+# local toolchain + build output
+/.venv/
+/.pio/
+/build/
+/dist/
+/sdkconfig
+/sdkconfig.*
+!/sdkconfig.defaults
+/dependencies.lock
+/managed_components/
+__pycache__/
+*.pyc
+/test/build/
+.vscode/
+/version.txt

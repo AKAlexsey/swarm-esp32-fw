@@ -1,0 +1,3 @@
+# Host tooling (installed into the repo-local .venv, see README)
+platformio==6.2.0
+pyserial>=3.5
