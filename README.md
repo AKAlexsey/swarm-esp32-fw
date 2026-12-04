@@ -7,7 +7,7 @@ updates it over the same UART (binary OTA frames, rollback). Wire contract: `esp
 Board: DOIT ESP32 DevKit V1 (ESP32-WROOM-32, 4 MB flash). Framework: PlatformIO + ESP-IDF 5.5.3
 (`platform = espressif32@6.13.0`, gcc 14.2). The ESP-NOW mesh runs in its own task (`components/mesh_esp`, F3a); the
 **release build (`env:esp32dev`) adds no UART0 output**: UART0 carries only contract messages (plus the ROM boot banner,
-which cannot be silenced on an ESP32).
+which cannot be silenced on an ESP32). `env:esp32dev_meshtest` is a TEST-ONLY image, see "Mesh test build".
 
 ## Layout
 
@@ -16,11 +16,11 @@ which cannot be silenced on an ESP32).
 | `components/link/` | **Pure C**, no ESP-IDF: CRC-32, input splitter (`sw_lp`), strict JSON (`sw_mj`), command validation (`sw_cmd`), writers (`sw_fmt`), OTA decisions (`sw_otl`), protocol session (`sw_session`, hardware via a `sw_hal_t` vtable) |
 | `components/identity/` | fw / MAC / reset reason, drone id in NVS, per-slot image hash |
 | `components/mesh/` | **Pure C**, no ESP-IDF, no Wi-Fi: ESP-NOW mesh core behind `sw_mesh_hal_t` / `sw_mesh_sink_t` vtables: air frame codec (`sw_air`), peer table (`sw_peers`), engine (`sw_mesh`), config (`sw_mesh_cfg`), time base (`sw_timebase`), empty ranging module (`sw_ranging`) |
-| `components/mesh_esp/` | ESP-IDF glue that runs the engine on the ESP-NOW radio (bring-up, callbacks, the mesh task, the command API) |
+| `components/mesh_esp/` | ESP-IDF glue that runs the engine on the ESP-NOW radio (bring-up, callbacks, the mesh task, the command API); `mesh_dbg.c` is the test-only UART0 reporter, compiled only with `SW_MESHTEST=1` |
 | `components/ota/` | `esp_ota_*` backend, mbedTLS SHA-256, 30 s rollback deadline |
 | `src/` | `app_main`, UART0 HAL |
 | `test/` | host unit tests (gcc, ASan/UBSan) + a host simulator |
-| `tools/` | `smoke.py`, `ota_send.py`, `package.py`, `image_info.py`, `pio_version.py`, `devinfo.py` |
+| `tools/` | `smoke.py`, `ota_send.py`, `package.py`, `image_info.py`, `pio_version.py`, `devinfo.py`, `meshtest.py` (two-board radio test) |
 | `partitions.csv`, `sdkconfig.defaults` | 4 MB map, rollback, silent console |
 
 ## Toolchain (repo-local, nothing system-wide)
@@ -42,12 +42,14 @@ make test                    # host unit tests (link + mesh, incl. ota_backend.c
 make fuzz [FUZZ_ITER=n]      # only the mesh fuzzers (decoder, on_radio_rx), 1e6 iterations each by default
 make -C test coverage        # gcov line/branch coverage of components/mesh/ (test/build_cov/*.gcov)
 make sim-check               # tools/smoke.py + tools/ota_send.py (all fault modes) against the host simulator
+make build-meshtest          # the TEST-ONLY radio-test image, .pio/build/esp32dev_meshtest (never flash it to a drone)
+make tools-test              # tools/package.py refuses the meshtest image; tools/meshtest.py against fake boards (~1 min)
 make package                 # dist/{firmware.bin,firmware-merged.bin,VERSION,SHA256SUMS}
 ```
 `make package` reads the version out of the image, refuses a stale or `-dirty` build and never touches a serial
 port. Publishing to `swarm-coord/firmware/esp32/` is a separate step, done only after the hardware milestones.
 
-If you change `sdkconfig.defaults`, delete `sdkconfig.esp32dev` (the generated copy wins over the defaults).
+If you change `sdkconfig.defaults`, delete `sdkconfig.esp32dev` and `sdkconfig.esp32dev_meshtest` (the generated copies win over the defaults).
 
 ### The `fw` version
 
@@ -56,6 +58,8 @@ changes or untracked files; `nogit` without a repository), kept to the last 31 c
 is a PlatformIO `pre:` script: on **every** `pio run` it rewrites `version.txt` (ESP-IDF's `PROJECT_VER` source) and,
 if the string changed, removes the CMake cache so PlatformIO reconfigures. No manual clean is ever needed.
 Check any image with `python3 tools/image_info.py .pio/build/esp32dev/firmware.bin`.
+The test-only env writes its own `version.meshtest.txt` (the same string plus `-meshtest`, kept inside the 31
+characters), so the two envs never rewrite each other's file and a test image can never report the `fw` of a release.
 
 ## Design notes (what review should look at)
 
@@ -292,6 +296,38 @@ console is NONE (no ROM printf channel), `ESP_WIFI_DEBUG_PRINT` and `ESP_PHY_DEB
 
 Release image sizes (F1 -> F3a): RAM 17144 -> 52932 B, flash 194215 -> 631539 B (31.1 % of the 1.94 MB slot).
 
+## Mesh test build (`env:esp32dev_meshtest`)
+
+**TEST-ONLY. Never flash it to a drone. `tools/package.py` refuses it** (by env name and by the `-meshtest` suffix of the
+`fw` string; `--allow-stale` does not lift that; `test/test_package.py`). Boards on the laptop's USB only. It is the
+release firmware plus `SW_MESHTEST=1` (about +17.6 KB RAM, +7.6 KB flash): a reporter that writes **debug lines to UART0**,
+all starting with `{"evt":"dbg_`, and three **test-only commands**. None of this is part of any contract. Build:
+`make build-meshtest` (or `.venv/bin/pio run -e esp32dev_meshtest`).
+
+Debug lines (JSON, one per line, not limited to 512 B): `dbg_join`, `dbg_leave` (with `silent_ms`), `dbg_id`, `dbg_dup`,
+`dbg_msg` (every MSG received: `src`, `uni`, `seq`, `len`, `tag`, `rssi`), `dbg_ack` (answer to a command), and a 1 Hz
+`dbg_status` with: `up_ms`, `id`, `mac`, `ch` / `txp` / `cc` / `schan` / `nchan` (read back from the driver), `t0` (engine start),
+`cfg` (announce, timeout, state_hz ...), `heap`, `heap_min`, `stk_mesh` / `stk_wr` (minimum free stack bytes), `time`, `synced`,
+`cnt` (the engine counters), `glue` (queue drops, send failures, `gap_max`, `out_drops`), `ev` (event counts) and `peers`
+(MAC, id, RSSI last/avg, age, rx, stream, lost, dup, old, resync, txok, txfail, state_rx, msg_uni, msg_bc). The UART is written by
+a separate low-priority task through a message buffer, so a slow UART never delays `tick()` (`out_drops` counts lines lost).
+
+Commands (the v1 session still sees the same bytes and answers each of them with its usual `unknown_cmd` error: ignore it):
+
+| Command | Effect |
+|---|---|
+| `{"cmd":"dbg_send","dst":"AA:BB:CC:DD:EE:FF"\|"bcast","len":16,"tag":0}` | queue one MSG of `len` bytes (0..243): bytes 0..3 = `tag` (u32 LE), then a fill. Answered by `dbg_ack` |
+| `{"cmd":"dbg_state","len":32}` | set a state blob of `len` bytes (0..241) and **keep it fresh** (re-set every 100 ms) so it is broadcast at the configured rate; `len` 0 stops and clears |
+| `{"cmd":"dbg_radio","ch":13,"txp":60}` | change channel and/or TX power at runtime (`ch`, `txp` optional; 0 = unchanged). The read-back shows in the next `dbg_status` |
+
+(`dbg_radio` is a third command beyond the two the task allowed: the channel-13 and second-TX-power measurements need a
+runtime switch, and the alternative is a rebuild and reflash per value.)
+
+`tools/meshtest.py --port A --port B` drives both boards (phases: boot, discover, unicast, broadcast, window, leave,
+channel, power, soak) and prints PASS/FAIL lines and the measurements; it refuses to run unless both `hello.fw` end in
+`-meshtest`. `test/test_meshtest.py` runs it against two fake boards (plumbing only). The hardware run and the restore of
+the release build are the commands in "Two-board radio test (F3a, spec 4.2)" below.
+
 ## Hardware procedure (run once on the laptop ESP32; repeat it exactly like this)
 
 **Stop and get the user's confirmation first** that the ESP32 is disconnected from the Pi harness (VIN, TX/RX, EN, GND)
@@ -330,6 +366,58 @@ connected from `ota_ok` to `ota_confirmed`, as `ota_send.py` does. On the Pi the
 `smoke.py` resets the board through RTS/DTR (RTS=EN, DTR=GPIO0 kept high) the way the DOIT USB-serial circuit expects;
 `--reset none` skips that (simulator, or a board that must not be reset). Only genuine ROM boot lines within 1 s after
 a reset it caused count as banner, anything else on UART0 that is not a JSON object fails the run.
+
+### Two-board radio test (F3a, spec 4.2) - hardware, needs the user's two ports
+
+**Stop first and get from the user** the two ports (`PORT_A`, `PORT_B`) and the confirmation that **neither board is on a
+Pi/drone harness** (laptop USB only) and that nothing else holds them (`fuser $PORT_A $PORT_B` prints nothing). Boards at
+about 1 m. The image sizes are now about 3 times the F1 ones (631 KB against 194 KB), so compare OTA **per frame**
+(`ms/frame`, bytes/s), not the totals in "Measured on hardware"; `ota_ok` after `ota_end` also takes longer (the 631 KB
+image is validated).
+
+```bash
+cd /home/akalexsey/AI_Projects/swarm-esp32-fw && git status --short          # clean tree: the images carry the commit hash
+PORT_A=/dev/ttyUSB?; PORT_B=/dev/ttyUSB?                                      # as named by the user
+ESPTOOL=~/.platformio/packages/tool-esptoolpy/esptool.py
+fuser $PORT_A $PORT_B                                                         # must print nothing
+for P in $PORT_A $PORT_B; do .venv/bin/python $ESPTOOL --port $P flash_id; done   # ESP32, 4MB, two different MACs
+
+# images (X = clean, Y = the same sources with another fw: an untracked file makes the string end in -dirty)
+.venv/bin/pio run -e esp32dev && cp .pio/build/esp32dev/firmware.bin /tmp/f3a_X.bin
+touch zz_otatest.tmp && .venv/bin/pio run -e esp32dev && cp .pio/build/esp32dev/firmware.bin /tmp/f3a_Y.bin; rm zz_otatest.tmp
+.venv/bin/pio run -e esp32dev && .venv/bin/pio run -e esp32dev_meshtest        # both envs rebuilt from the clean tree
+python3 tools/image_info.py /tmp/f3a_X.bin --field version; python3 tools/image_info.py /tmp/f3a_Y.bin --field version
+
+# 1. release build on board A: v1 regression with the radio on
+.venv/bin/pio run -e esp32dev -t erase --upload-port $PORT_A && .venv/bin/pio run -e esp32dev -t upload --upload-port $PORT_A
+.venv/bin/python tools/smoke.py --port $PORT_A            # all checks pass, incl. "no line other than JSON objects": UART0 silent
+.venv/bin/python tools/devinfo.py --port $PORT_A          # fw = X
+
+# 2. OTA with the radio on (alternate X and Y so every transfer changes the image), then the faults, then --no-confirm
+for B in "460800 1024" "921600 4096"; do set -- $B
+  .venv/bin/python tools/ota_send.py --port $PORT_A --image /tmp/f3a_Y.bin --baud $1 --chunk $2 | tee /tmp/ota_$1_Y.log | tail -4
+  grep -E '"evt":"(ota_ready|ota_ok)"' /tmp/ota_$1_Y.log        # ota_ok - ota_ready = transfer time; / frames = ms per frame
+  .venv/bin/python tools/ota_send.py --port $PORT_A --image /tmp/f3a_X.bin --baud $1 --chunk $2 | tee /tmp/ota_$1_X.log | tail -4
+done
+for F in corrupt bad-crc dup skip abort silence; do
+  .venv/bin/python tools/ota_send.py --port $PORT_A --image /tmp/f3a_Y.bin --baud 460800 --fault $F | tail -3
+done
+.venv/bin/python tools/ota_send.py --port $PORT_A --image /tmp/f3a_Y.bin --baud 460800 --no-confirm | tail -4   # rolls back ~30 s later
+.venv/bin/python tools/smoke.py --port $PORT_A            # still passes after all of that
+
+# 3. the mesh: the meshtest image on both boards, then the measurements (about 17 min with the default 600 s soak)
+for P in $PORT_A $PORT_B; do .venv/bin/pio run -e esp32dev_meshtest -t erase --upload-port $P \
+  && .venv/bin/pio run -e esp32dev_meshtest -t upload --upload-port $P; done
+.venv/bin/python tools/meshtest.py --port $PORT_A --port $PORT_B --window 60 --soak 600 --json /tmp/meshtest.json | tee /tmp/meshtest.log
+# a second run with the heap/stack numbers after the soak is in the soak_A / soak_B part of /tmp/meshtest.json
+
+# 4. put the release build back on BOTH boards, nothing meshtest may stay on a board
+for P in $PORT_A $PORT_B; do .venv/bin/pio run -e esp32dev -t erase --upload-port $P \
+  && .venv/bin/pio run -e esp32dev -t upload --upload-port $P && .venv/bin/python tools/smoke.py --port $P; done
+```
+`meshtest.py` stores the ids `MT_A` / `MT_B` on the two boards (NVS); the erase in step 4 removes them. In step 2, if a fault run
+leaves the image Y pending, `ota_send.py` itself confirms or rolls back as documented above; run `devinfo.py` to see which
+image is running before the next transfer.
 
 ### Cable-pull test (spec acceptance d) - manual, needs a person at the board
 

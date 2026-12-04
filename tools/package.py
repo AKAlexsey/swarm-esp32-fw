@@ -7,6 +7,8 @@ Writes:   firmware.bin          app image (what ota_begin sends; 0x10000 slot)
           SHA256SUMS            `sha256sum -c` compatible
 It only reads .pio/build/<env>/ ; it never touches a serial port and never publishes anything.
 Refuses a stale build (image version != current git version) unless --allow-stale.
+Refuses the test-only radio-test image (env esp32dev_meshtest, `fw` ending in "-meshtest"), ALWAYS: --allow-stale does
+not lift that. Such an image must never reach swarm-coord/firmware/esp32/ or a drone.
 """
 import argparse
 import glob
@@ -21,6 +23,16 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import image_info  # noqa: E402
 import pio_version  # noqa: E402
+
+
+def refuse_meshtest(env, version=None):
+    """SystemExit for the test-only image: judged by the env name first, then by the `fw` string read out of the image."""
+    if env.endswith(pio_version.MESHTEST_ENV_SUFFIX):
+        raise SystemExit("refusing to package env %r: it is the test-only mesh radio test build and must never be "
+                         "published or flashed to a drone" % env)
+    if version is not None and version.endswith(pio_version.MESHTEST_SUFFIX):
+        raise SystemExit("refusing to package a test-only image (fw=%r ends in %r): it must never be published or "
+                         "flashed to a drone" % (version, pio_version.MESHTEST_SUFFIX))
 
 
 def find_esptool():
@@ -42,10 +54,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--env", default="esp32dev")
     ap.add_argument("--out", default=os.path.join(ROOT, "dist"))
+    ap.add_argument("--build-dir", help="default: .pio/build/<env>")
     ap.add_argument("--allow-stale", action="store_true")
     a = ap.parse_args()
 
-    build = os.path.join(ROOT, ".pio", "build", a.env)
+    refuse_meshtest(a.env)
+    build = a.build_dir or os.path.join(ROOT, ".pio", "build", a.env)
     parts = {
         "bootloader": os.path.join(build, "bootloader.bin"),
         "partitions": os.path.join(build, "partitions.bin"),
@@ -56,6 +70,7 @@ def main():
             raise SystemExit("missing %s (%s): run `pio run` first" % (k, p))
 
     info = image_info.inspect(parts["app"])
+    refuse_meshtest(a.env, info["version"])
     want = pio_version.compute_version(ROOT)
     if info["version"] != want and not a.allow_stale:
         raise SystemExit("stale build: image says fw=%r, git says %r. Run `pio run` again." % (info["version"], want))

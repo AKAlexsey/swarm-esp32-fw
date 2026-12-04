@@ -11,14 +11,22 @@ PlatformIO runs this file as a `pre:` extra script on EVERY `pio run`. It writes
 PROJECT_VER source) and, when the content changed, deletes the CMake cache so PlatformIO re-runs the CMake
 configure step: CMake itself would otherwise keep the version of the first configure.
 
+The test-only env (name ends in `_meshtest`) gets its own file, `version.meshtest.txt`, whose string ends in
+"-meshtest" (the suffix is part of the 31 kept characters, so it always survives). The two envs never rewrite each
+other's file, so alternating builds do not force a reconfigure. tools/package.py refuses any image whose `fw` ends
+in "-meshtest".
+
 CLI:  python3 tools/pio_version.py            print the version
       python3 tools/pio_version.py --write    also (re)write version.txt
+      add --meshtest for the test env's string / version.meshtest.txt
 """
 import os
 import subprocess
 import sys
 
 MAX_LEN = 31
+MESHTEST_SUFFIX = "-meshtest"
+MESHTEST_ENV_SUFFIX = "_meshtest"
 try:
     ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 except NameError:  # SCons executes extra scripts without __file__; _pio_pre_script passes the real root
@@ -37,20 +45,25 @@ def shorten(version, max_len=MAX_LEN):
     return version if len(version) <= max_len else version[-max_len:].lstrip("-.")
 
 
-def compute_version(root=ROOT):
+def compute_version(root=ROOT, suffix=""):
     desc = _git(root, "describe", "--tags", "--dirty", "--always")
     if not desc:
-        return "nogit"
-    status = _git(root, "status", "--porcelain", "--untracked-files=normal")
-    if status and not desc.endswith("-dirty"):
-        desc += "-dirty"
-    return shorten(desc)
+        desc = "nogit"
+    else:
+        status = _git(root, "status", "--porcelain", "--untracked-files=normal")
+        if status and not desc.endswith("-dirty"):
+            desc += "-dirty"
+    return shorten(desc + suffix)
 
 
-def write_version(root=ROOT):
+def version_file(meshtest=False):
+    return "version.meshtest.txt" if meshtest else "version.txt"
+
+
+def write_version(root=ROOT, meshtest=False):
     """Returns (version, changed)."""
-    version = compute_version(root)
-    path = os.path.join(root, "version.txt")
+    version = compute_version(root, MESHTEST_SUFFIX if meshtest else "")
+    path = os.path.join(root, version_file(meshtest))
     try:
         with open(path, encoding="ascii") as fh:
             old = fh.read().strip()
@@ -64,7 +77,8 @@ def write_version(root=ROOT):
 
 def _pio_pre_script(env):  # pragma: no cover - runs inside SCons
     root = env.subst("$PROJECT_DIR")
-    version, changed = write_version(root)
+    meshtest = env.subst("$PIOENV").endswith(MESHTEST_ENV_SUFFIX)
+    version, changed = write_version(root, meshtest)
     if changed:
         cache = os.path.join(env.subst("$BUILD_DIR"), "CMakeCache.txt")
         if os.path.isfile(cache):
@@ -77,7 +91,8 @@ if "Import" in globals():  # executed by PlatformIO (SCons) as an extra script
     _pio_pre_script(env)  # type: ignore  # noqa: F821
 
 if __name__ == "__main__":
+    mt = "--meshtest" in sys.argv
     if "--write" in sys.argv:
-        print(write_version()[0])
+        print(write_version(meshtest=mt)[0])
     else:
-        print(compute_version())
+        print(compute_version(suffix=MESHTEST_SUFFIX if mt else ""))

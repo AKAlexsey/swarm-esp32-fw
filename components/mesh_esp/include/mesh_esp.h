@@ -24,6 +24,11 @@
 extern "C" {
 #endif
 
+/* env:esp32dev_meshtest defines SW_MESHTEST=1 (platformio.ini). Every release build has it 0. */
+#ifndef SW_MESHTEST
+#define SW_MESHTEST 0
+#endif
+
 /* ---- radio defaults (the mesh tunables themselves come from sw_mesh_cfg_t) ---- */
 #define MESH_ESP_COUNTRY_DEF   "DE"   /* ETSI: channels 1..13 allowed (the "01" world default only allows 1..11) */
 
@@ -33,7 +38,11 @@ extern "C" {
 #define MESH_ESP_LOOP_MS       10     /* mesh task wake-up bound: tick() runs at least this often (spec: <= 50 ms) */
 #define MESH_ESP_TASK_PRIO     4      /* below the link task (5): the Pi link is never delayed by the mesh */
 #ifndef MESH_ESP_TASK_STACK
+#if SW_MESHTEST
+#define MESH_ESP_TASK_STACK    6144   /* the test sink formats JSON in this task */
+#else
 #define MESH_ESP_TASK_STACK    4096
+#endif
 #endif
 #define MESH_ESP_SET_ID_WAIT_MS 50    /* set_id may wait this long for a free command slot: losing it would desynchronise the id */
 
