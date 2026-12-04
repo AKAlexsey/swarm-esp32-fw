@@ -33,15 +33,18 @@ typedef struct {
 
 /* Every callback is optional (NULL = ignore). Pointers are valid only during the call. */
 typedef struct {
-    void (*on_peer_join)(void *ctx, const sw_peer_t *p);        /* first frame from a new MAC (id may still be "") */
-    void (*on_peer_leave)(void *ctx, const sw_peer_t *p);       /* silent for more than peer_timeout_ms; final stats */
+    void (*on_peer_join)(void *ctx, const sw_peer_t *p);        /* first frame from a new MAC, or a LOST peer heard again */
+    void (*on_peer_leave)(void *ctx, const sw_peer_t *p);       /* silent for more than peer_timeout_ms: now LOST (it stays
+                                                                   in the table); final stats */
     void (*on_peer_id)(void *ctx, const sw_peer_t *p, const char *old_id);   /* id changed (also "" -> first id) */
     void (*on_msg)(void *ctx, const uint8_t src[SW_MAC_LEN], bool unicast, uint16_t seq,
                    const uint8_t *payload, size_t len, int8_t rssi);
     void (*on_state)(void *ctx, const uint8_t src[SW_MAC_LEN], uint16_t age_ms,
                      const uint8_t *blob, size_t len, int8_t rssi);   /* age_ms: age of the blob when it was sent */
-    /* same id, another MAC (or ours). Once per (MAC, id): repeated announces are not reported again until that peer's
-     * id changes, the peer leaves, or our own id changes. rx_dup_id still counts every announce. */
+    /* A frame from another MAC that carries the id of an ACTIVE peer, or our own id: the frame is ignored (no join, no
+     * delivery). Reported once per (MAC, id): not again until that MAC is heard with another id (or becomes a peer), or
+     * our own id changes. rx_dup_id still counts every ignored frame. A MAC that carries the id of a LOST peer is a board
+     * swap, not a duplicate: it takes the entry over. */
     void (*on_dup_id)(void *ctx, const uint8_t src[SW_MAC_LEN], const char *id);
 } sw_mesh_sink_t;
 
@@ -59,7 +62,7 @@ typedef struct {
     uint32_t rx_bad_swarm, rx_bad_version, rx_bad_type, rx_bad_id, rx_bad_payload;
     uint32_t rx_peers_full;          /* valid frames from a new MAC dropped: the table is full */
     uint32_t rx_seq_dup, rx_seq_old; /* stream frames dropped as duplicates / late */
-    uint32_t rx_dup_id;
+    uint32_t rx_dup_id;              /* frames ignored because their id is taken by another active peer (or is ours) */
     /* peers */
     uint32_t peer_joins, peer_leaves, peer_id_changes;
 } sw_mesh_counters_t;
@@ -67,11 +70,17 @@ typedef struct {
 typedef enum {
     SW_MESH_OK = 0,
     SW_MESH_E_ARG,
-    SW_MESH_E_NO_PEER,   /* unicast to a MAC that is not a live peer (unknown, or it left) */
+    SW_MESH_E_NO_PEER,   /* unicast to a MAC that is not an ACTIVE peer (unknown, or lost) */
     SW_MESH_E_TOO_BIG,
     SW_MESH_E_NO_ID,     /* tx_requires_id and our id is empty (contract 8.3: the Pi sees bad_arg, field "id") */
     SW_MESH_E_RADIO      /* radio_send returned false */
 } sw_mesh_err_t;
+
+typedef struct {
+    bool    used;
+    uint8_t mac[SW_MAC_LEN];
+    char    id[SW_ID_MAX + 1];
+} sw_dup_t;
 
 typedef struct {
     const sw_mesh_hal_t  *hal;
@@ -82,6 +91,8 @@ typedef struct {
     uint8_t               own[SW_MAC_LEN];
     char                  id[SW_ID_MAX + 1];
     sw_peers_t            peers;
+    sw_dup_t              dup[SW_CFG_DUP_TRACK];   /* reported duplicate (MAC, id) pairs */
+    uint8_t               dup_next;
     sw_timebase_t         tb;
     sw_ranging_t          ranging;
     uint16_t              bseq;          /* broadcast-stream sequence (announce, state, broadcast msg) */
@@ -123,11 +134,14 @@ sw_mesh_err_t sw_mesh_send(sw_mesh_t *m, const uint8_t dst[SW_MAC_LEN], const ui
 /* Broadcast message (part of the broadcast stream). */
 sw_mesh_err_t sw_mesh_broadcast(sw_mesh_t *m, const uint8_t *payload, size_t len, uint16_t *seq_out);
 
-/* peer table read API */
-unsigned sw_mesh_peer_count(const sw_mesh_t *m);
-const sw_peer_t *sw_mesh_peer_at(const sw_mesh_t *m, unsigned n);                      /* n-th live peer or NULL */
-const sw_peer_t *sw_mesh_peer_find(const sw_mesh_t *m, const uint8_t mac[SW_MAC_LEN]);
-const sw_peer_t *sw_mesh_peer_find_id(const sw_mesh_t *m, const char *id);
+/* Peer table read API. Entries are ACTIVE or LOST (sw_peer_t.state); a lost peer stays listed until a new peer needs the
+ * room (the oldest lost entry is reused) or a new MAC takes over its id. Pointers stay valid until the next engine call. */
+unsigned sw_mesh_peer_total(const sw_mesh_t *m);                                       /* all entries */
+unsigned sw_mesh_peer_active_count(const sw_mesh_t *m);                                /* ACTIVE entries (status.peers) */
+const sw_peer_t *sw_mesh_peer_at(const sw_mesh_t *m, unsigned n);                      /* n-th entry of 0..total-1, or NULL */
+const sw_peer_t *sw_mesh_peer_find(const sw_mesh_t *m, const uint8_t mac[SW_MAC_LEN]); /* active or lost, or NULL */
+const sw_peer_t *sw_mesh_peer_find_id(const sw_mesh_t *m, const char *id);             /* the ACTIVE peer with this id, or NULL */
+uint32_t sw_mesh_peer_age_ms(const sw_mesh_t *m, const sw_peer_t *p);                  /* ms since the last frame (peers: last_seen_ms) */
 
 const sw_mesh_counters_t *sw_mesh_counters(const sw_mesh_t *m);
 void sw_mesh_counters_clear(sw_mesh_t *m);

@@ -405,7 +405,7 @@ static void mesh_task(void *arg)
             last_snap = t;
             portENTER_CRITICAL(&s_mux);
             s_snap.cnt = *sw_mesh_counters(&s_mesh);
-            s_snap.peers = (uint8_t)sw_mesh_peer_count(&s_mesh);
+            s_snap.peers = (uint8_t)sw_mesh_peer_active_count(&s_mesh);
             s_snap.time_synced = sw_mesh_time_synced(&s_mesh);
             portEXIT_CRITICAL(&s_mux);
         }

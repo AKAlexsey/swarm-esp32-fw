@@ -1,4 +1,5 @@
 /* sw_mesh: one engine against a fake HAL (frame capture, manual clock). The multi-node scenarios are in test_mesh_sim.c. */
+#include <stdio.h>
 #include <string.h>
 
 #include "sw_mesh.h"
@@ -25,6 +26,7 @@ typedef struct {
     size_t   last_plen;
     int8_t   last_rssi;
     uint8_t  last_src[SW_MAC_LEN];
+    uint8_t  last_dup_src[SW_MAC_LEN];
 } fk_t;
 
 static bool f_send(void *c, const uint8_t *dst, const uint8_t *buf, size_t len)
@@ -70,7 +72,7 @@ static void k_state(void *c, const uint8_t *src, uint16_t age, const uint8_t *bl
     f->last_rssi = rssi;
     memcpy(f->last_src, src, SW_MAC_LEN);
 }
-static void k_dup(void *c, const uint8_t *src, const char *id) { (void)src; fk_t *f = c; f->dups++; strcpy(f->last_id, id); }
+static void k_dup(void *c, const uint8_t *src, const char *id) { fk_t *f = c; f->dups++; strcpy(f->last_id, id); memcpy(f->last_dup_src, src, SW_MAC_LEN); }
 static const sw_mesh_sink_t FSINK = {k_join, k_leave, k_id, k_msg, k_state, k_dup};
 
 static void fk_start(fk_t *f, sw_mesh_t *m, const sw_mesh_cfg_t *cfg)
@@ -611,7 +613,7 @@ static void test_rx(void)
     CHECK_INT(k->rx_bad_type, 1);
     sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n - 1);
     CHECK_INT(k->rx_bad_payload, 1);
-    CHECK_INT(sw_mesh_peer_count(&m), 0);
+    CHECK_INT(sw_mesh_peer_active_count(&m), 0);
     CHECK_INT(f.joins, 0);
     CHECK_INT(k->rx_ok, 0);
 
@@ -620,7 +622,7 @@ static void test_rx(void)
     CHECK_INT(f.joins, 1);
     CHECK_STR(f.last_id, "DRONE_2");
     CHECK_INT(f.ids, 0);
-    CHECK_INT(sw_mesh_peer_count(&m), 1);
+    CHECK_INT(sw_mesh_peer_active_count(&m), 1);
     CHECK_STR(sw_mesh_peer_at(&m, 0)->id, "DRONE_2");
     CHECK(sw_mesh_peer_find_id(&m, "DRONE_2") == sw_mesh_peer_find(&m, PEER_A));
     CHECK(sw_mesh_peer_find_id(&m, "DRONE_9") == NULL);
@@ -744,7 +746,7 @@ static void test_rx(void)
     /* counters clear */
     sw_mesh_counters_clear(&m);
     CHECK_INT(k->rx_ok, 0);
-    CHECK_INT(sw_mesh_peer_count(&m), 2);
+    CHECK_INT(sw_mesh_peer_active_count(&m), 2);
 
     /* a NULL sink and NULL callbacks are fine */
     fk_t g;
@@ -765,7 +767,7 @@ static void test_rx(void)
     sw_mesh_on_radio_rx(&m2, PEER_B, -50, buf, n);
     g.now += 5000;
     sw_mesh_tick(&m2);
-    CHECK_INT(sw_mesh_peer_count(&m2), 0);
+    CHECK_INT(sw_mesh_peer_active_count(&m2), 0);
     sw_mesh_sink_t empty;
     memset(&empty, 0, sizeof empty);
     CHECK(sw_mesh_init(&m2, &c, &FHAL, &g, &empty, NULL));
@@ -783,13 +785,13 @@ static void test_rx(void)
         n = mk(buf, SW_AIR_MSG, 0, 0, NULL, 0, pl, 1);
         sw_mesh_on_radio_rx(&m, mac, -50, buf, n);
     }
-    CHECK_INT(sw_mesh_peer_count(&m), SW_PEERS_MAX);
+    CHECK_INT(sw_mesh_peer_active_count(&m), SW_PEERS_MAX);
     CHECK_INT(f.msgs, SW_PEERS_MAX);
     uint8_t extra[SW_MAC_LEN] = {0x02, 0, 0, 0, 2, 0};
     sw_mesh_on_radio_rx(&m, extra, -50, buf, n);
     CHECK_INT(sw_mesh_counters(&m)->rx_peers_full, 1);
     CHECK_INT(f.msgs, SW_PEERS_MAX);                                    /* its message was not delivered */
-    CHECK_INT(sw_mesh_peer_count(&m), SW_PEERS_MAX);
+    CHECK_INT(sw_mesh_peer_active_count(&m), SW_PEERS_MAX);
 }
 
 static void test_time(void)
@@ -837,7 +839,8 @@ static void test_time(void)
     CHECK_INT(d.mesh_time_ms, 777777 + 250);
 }
 
-/* F3a 3.4: a duplicate id is reported to the sink once per (MAC, id), not on every announce (~2 per second) */
+/* Contract 8.3, as aligned in F1b: a frame from another MAC with the id of an ACTIVE peer (or our own id) is ignored and
+ * reported once per (MAC, id) */
 static void test_dup_id_once(void)
 {
     sw_mesh_cfg_t c;
@@ -850,59 +853,184 @@ static void test_dup_id_once(void)
     fk_start(&f, &m, &c);
     CHECK(sw_mesh_set_id(&m, "DRONE_1"));
 
-    /* A holds DRONE_7. B announces the same id 20 times: the counter counts all, the sink hears one */
+    /* A holds DRONE_7. B announces the same id 20 times: ignored, the counter counts all, the sink hears one */
     n = mk(buf, SW_AIR_ANNOUNCE, 0, seq++, "DRONE_7", 0, NULL, 0);
     sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
     CHECK_INT(f.dups, 0);
+    CHECK_INT(f.joins, 1);
     for (int i = 0; i < 20; i++) {
-        f.now += 500;
+        f.now += 100;
         n = mk(buf, SW_AIR_ANNOUNCE, 0, (uint16_t)(100 + i), "DRONE_7", 0, NULL, 0);
         sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
         n = mk(buf, SW_AIR_ANNOUNCE, 0, (uint16_t)(1 + i), "DRONE_7", 0, NULL, 0);
-        sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);          /* A keeps announcing too: it now also clashes with B */
+        sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);          /* the holder keeps announcing: it is NOT a duplicate */
     }
-    CHECK_INT(f.dups, 2);                                        /* B once and A once (a different MAC), not 40 */
-    CHECK_INT(sw_mesh_counters(&m)->rx_dup_id, 40);              /* the counter is not rate-limited */
+    CHECK_INT(f.dups, 1);                                        /* B once, not 20 */
+    CHECK_STR(f.last_id, "DRONE_7");
+    CHECK(sw_mac_equal(f.last_dup_src, PEER_B));
+    CHECK_INT(sw_mesh_counters(&m)->rx_dup_id, 20);              /* the counter is not rate-limited */
+    CHECK_INT(f.joins, 1);                                       /* B never joined ... */
+    CHECK(sw_mesh_peer_find(&m, PEER_B) == NULL);                /* ... and has no entry */
+    CHECK_INT(sw_mesh_peer_total(&m), 1);
+    CHECK_INT(sw_mesh_counters(&m)->rx_ok, 21);                  /* only A's 20 + 1 frames were processed */
+    CHECK_INT(f.msgs + f.states, 0);                             /* nothing from B reaches the sink: no delivery */
+    n = mk(buf, SW_AIR_MSG, 0, 500, "DRONE_7", 0, (const uint8_t *)"zz", 2);
+    sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);                /* not only announces: any frame with the taken id */
+    CHECK_INT(f.msgs, 0);
+    CHECK_INT(f.dups, 1);
+    CHECK_INT(sw_mesh_counters(&m)->rx_dup_id, 21);
 
-    /* the id changes: judged afresh. Another id that clashes is a new report, the old one is not repeated */
-    n = mk(buf, SW_AIR_ANNOUNCE, 0, 200, "DRONE_1", 0, NULL, 0);   /* ours */
+    /* a frame with OUR id from another MAC is ignored too, once */
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 200, "DRONE_1", 0, NULL, 0);
     sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
-    CHECK_INT(f.dups, 3);
+    CHECK_INT(f.dups, 2);
     CHECK_STR(f.last_id, "DRONE_1");
     n = mk(buf, SW_AIR_ANNOUNCE, 0, 201, "DRONE_1", 0, NULL, 0);
     sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
-    CHECK_INT(f.dups, 3);
+    CHECK_INT(f.dups, 2);
+    CHECK(sw_mesh_peer_find(&m, PEER_B) == NULL);
 
-    /* B changes to a unique id and back to the clashing one: reported again */
+    /* B changes to a unique id: it joins (it is no longer a duplicate); asking for the taken id again is reported again */
     n = mk(buf, SW_AIR_ANNOUNCE, 0, 202, "DRONE_9", 0, NULL, 0);
     sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
-    CHECK_INT(f.dups, 3);
+    CHECK_INT(f.dups, 2);
+    CHECK_INT(f.joins, 2);
+    CHECK_STR(sw_mesh_peer_find(&m, PEER_B)->id, "DRONE_9");
     n = mk(buf, SW_AIR_ANNOUNCE, 0, 203, "DRONE_1", 0, NULL, 0);
     sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
-    CHECK_INT(f.dups, 4);
+    CHECK_INT(f.dups, 3);
+    CHECK_STR(sw_mesh_peer_find(&m, PEER_B)->id, "DRONE_9");     /* the ignored frame did not change its id */
 
-    /* our own id changes: every verdict is new, the same peer's repeated announce is reported again */
+    /* our own id changes: every verdict is new */
     CHECK(sw_mesh_set_id(&m, "DRONE_2"));
     n = mk(buf, SW_AIR_ANNOUNCE, 0, 204, "DRONE_1", 0, NULL, 0);
-    sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);                /* no clash any more */
-    CHECK_INT(f.dups, 4);
-    CHECK(sw_mesh_set_id(&m, "DRONE_1"));
+    sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);                /* no clash any more: B takes the id */
+    CHECK_INT(f.dups, 3);
+    CHECK_STR(sw_mesh_peer_find(&m, PEER_B)->id, "DRONE_1");
+    CHECK(sw_mesh_set_id(&m, "DRONE_1"));                        /* now it clashes with ours */
     n = mk(buf, SW_AIR_ANNOUNCE, 0, 205, "DRONE_1", 0, NULL, 0);
     sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
-    CHECK_INT(f.dups, 5);
+    CHECK_INT(f.dups, 4);
     CHECK(sw_mesh_set_id(&m, "DRONE_1"));                        /* setting the same id again changes nothing */
     n = mk(buf, SW_AIR_ANNOUNCE, 0, 206, "DRONE_1", 0, NULL, 0);
     sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
-    CHECK_INT(f.dups, 5);
+    CHECK_INT(f.dups, 4);
+}
 
-    /* B leaves (silent past the timeout) and joins again with the clashing id: reported again */
-    int leaves = f.leaves;
+/* A lost peer stays listed, comes back by itself, and its id is free for a new board (a board swap, not a duplicate).
+ * A full table reuses the oldest lost entry and never an active one. Contract 8.1 `peers` and 8.2 `peer`. */
+static void test_lost_peers(void)
+{
+    sw_mesh_cfg_t c;
+    cfg_f1(&c);
+    sw_mesh_t m;
+    fk_t f;
+    uint8_t buf[SW_AIR_FRAME_MAX];
+    size_t n;
+    const uint8_t blob[2] = {1, 2};
+    fk_start(&f, &m, &c);
+    CHECK(sw_mesh_set_id(&m, "DRONE_1"));
+
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "DRONE_2", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "DRONE_3", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_B, -52, buf, n);
+    CHECK_INT(sw_mesh_peer_active_count(&m), 2);
+    CHECK_INT(sw_mesh_peer_total(&m), 2);
+    CHECK_INT(sw_mesh_peer_at(&m, 0)->state, SW_PEER_ACTIVE);
+    CHECK_INT(sw_mesh_peer_age_ms(&m, sw_mesh_peer_at(&m, 0)), 0);
+
+    /* B keeps talking, A falls silent for more than the timeout (2 s): A is lost, listed, not counted as active */
+    for (int i = 0; i < 6; i++) {
+        run_ticks(&f, &m, 500, 100);
+        n = mk(buf, SW_AIR_ANNOUNCE, 0, (uint16_t)(1 + i), "DRONE_3", 0, NULL, 0);
+        sw_mesh_on_radio_rx(&m, PEER_B, -52, buf, n);
+    }
+    CHECK_INT(f.leaves, 1);
+    CHECK_INT(sw_mesh_peer_total(&m), 2);
+    CHECK_INT(sw_mesh_peer_active_count(&m), 1);
+    const sw_peer_t *pa = sw_mesh_peer_find(&m, PEER_A);
+    CHECK(pa != NULL && pa->state == SW_PEER_LOST);
+    CHECK_STR(pa->id, "DRONE_2");
+    CHECK(sw_mesh_peer_age_ms(&m, pa) >= 2000);
+    CHECK(sw_mesh_peer_find_id(&m, "DRONE_2") == NULL);          /* by id: active peers only ... */
+    CHECK(sw_mesh_peer_find_id(&m, "DRONE_3") != NULL);
+    CHECK_INT(sw_mesh_send(&m, PEER_A, blob, 2, NULL), SW_MESH_E_NO_PEER);   /* ... and nothing is sent to a lost one */
+    CHECK_INT(sw_mesh_send(&m, PEER_B, blob, 2, NULL), SW_MESH_OK);
+    run_ticks(&f, &m, 5000, 100);                                /* a lost peer is not reported lost again */
+    CHECK_INT(f.leaves, 2);                                      /* (B has fallen silent now: its own leave) */
+
+    /* a frame from the lost MAC: active again, a join, with the same table slot (no second entry) */
+    int joins = f.joins;
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 9, "DRONE_2", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -48, buf, n);
+    CHECK_INT(f.joins, joins + 1);
+    CHECK_INT(sw_mesh_peer_total(&m), 2);
+    CHECK_INT(sw_mesh_peer_find(&m, PEER_A)->state, SW_PEER_ACTIVE);
+    CHECK_INT(sw_mesh_peer_active_count(&m), 1);
+    CHECK_INT(sw_mesh_send(&m, PEER_A, blob, 2, NULL), SW_MESH_OK);
+
+    /* board swap: A is lost again; a NEW MAC (C) announces A's id: it replaces the lost entry, no dup_id */
+    uint8_t PEER_C[SW_MAC_LEN] = {0x02, 0, 0, 0, 0, 0x13};
     run_ticks(&f, &m, 3000, 100);
-    CHECK(f.leaves > leaves);
-    CHECK(sw_mesh_peer_find(&m, PEER_B) == NULL);
-    n = mk(buf, SW_AIR_ANNOUNCE, 0, 300, "DRONE_1", 0, NULL, 0);
-    sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
-    CHECK_INT(f.dups, 6);
+    CHECK_INT(sw_mesh_peer_find(&m, PEER_A)->state, SW_PEER_LOST);
+    int dups = f.dups;
+    joins = f.joins;
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "DRONE_2", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_C, -49, buf, n);
+    CHECK_INT(f.dups, dups);                                     /* NOT a duplicate */
+    CHECK_INT(f.joins, joins + 1);
+    CHECK(sw_mesh_peer_find(&m, PEER_A) == NULL);                /* the old board's entry is gone */
+    CHECK(sw_mesh_peer_find(&m, PEER_C) != NULL);
+    CHECK(sw_mesh_peer_find_id(&m, "DRONE_2") == sw_mesh_peer_find(&m, PEER_C));
+    CHECK_INT(sw_mesh_peer_total(&m), 2);                        /* B (lost) and C */
+    /* the old board comes back while the new one is active: now IT is the duplicate */
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 20, "DRONE_2", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -49, buf, n);
+    CHECK_INT(f.dups, dups + 1);
+    CHECK(sw_mac_equal(f.last_dup_src, PEER_A));
+    CHECK(sw_mesh_peer_find(&m, PEER_A) == NULL);
+
+    /* the id of a lost peer taken by a MAC that is already a peer (an id change): the lost entry goes too */
+    run_ticks(&f, &m, 3000, 100);                                /* everybody is lost now */
+    CHECK_INT(sw_mesh_peer_active_count(&m), 0);
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 30, "DRONE_3", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_C, -49, buf, n);                /* C revives (as itself) but now calls itself DRONE_3 */
+    CHECK(sw_mesh_peer_find(&m, PEER_B) == NULL);            /* B was the lost DRONE_3 */
+    CHECK_STR(sw_mesh_peer_find(&m, PEER_C)->id, "DRONE_3");
+    CHECK_INT(sw_mesh_peer_total(&m), 1);
+
+    /* a full table (16 peers): lost entries are reused oldest first, active ones never */
+    fk_start(&f, &m, &c);
+    CHECK(sw_mesh_set_id(&m, "DRONE_1"));
+    for (int i = 0; i < SW_PEERS_MAX; i++) {
+        uint8_t mac[SW_MAC_LEN] = {0x02, 0, 0, 0, 1, (uint8_t)i};
+        char id[SW_ID_MAX + 1];
+        snprintf(id, sizeof id, "P%d", i);
+        n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, id, 0, NULL, 0);
+        sw_mesh_on_radio_rx(&m, mac, -50, buf, n);
+        f.now += 100;
+    }
+    CHECK_INT(sw_mesh_peer_active_count(&m), SW_PEERS_MAX);
+    uint8_t extra[SW_MAC_LEN] = {0x02, 0, 0, 0, 2, 0};
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "EXTRA", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, extra, -50, buf, n);                 /* every slot is active: dropped, nobody evicted */
+    CHECK_INT(sw_mesh_counters(&m)->rx_peers_full, 1);
+    CHECK(sw_mesh_peer_find(&m, extra) == NULL);
+    f.now += 2000 - 100 * SW_PEERS_MAX + 105;                    /* peers 0 and 1 are now older than the timeout */
+    sw_mesh_tick(&m);
+    unsigned lost_n = SW_PEERS_MAX - sw_mesh_peer_active_count(&m);
+    CHECK(lost_n >= 2 && lost_n < SW_PEERS_MAX);
+    uint8_t first[SW_MAC_LEN] = {0x02, 0, 0, 0, 1, 0};
+    uint8_t second[SW_MAC_LEN] = {0x02, 0, 0, 0, 1, 1};
+    CHECK_INT(sw_mesh_peer_find(&m, first)->state, SW_PEER_LOST);
+    sw_mesh_on_radio_rx(&m, extra, -50, buf, n);                 /* a new MAC takes the OLDEST lost entry (peer 0) */
+    CHECK(sw_mesh_peer_find(&m, extra) != NULL);
+    CHECK_INT(sw_mesh_peer_find(&m, extra)->state, SW_PEER_ACTIVE);
+    CHECK(sw_mesh_peer_find(&m, first) == NULL);
+    CHECK(sw_mesh_peer_find(&m, second) != NULL);                /* the next oldest is still there */
+    CHECK_INT(sw_mesh_peer_total(&m), SW_PEERS_MAX);
+    CHECK_INT(sw_mesh_counters(&m)->rx_peers_full, 1);
 }
 
 void test_mesh_engine(void)
@@ -915,6 +1043,7 @@ void test_mesh_engine(void)
     test_send_api();
     test_rx();
     test_dup_id_once();
+    test_lost_peers();
     test_time();
 
     /* set_config on a running engine: validated, applied; the peers stay */

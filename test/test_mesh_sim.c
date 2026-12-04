@@ -9,7 +9,7 @@ static int count_peers_all(const sim_air_t *a, int want)
 {
     int ok = 0;
     for (int i = 0; i < a->n; i++) {
-        if (!a->node[i].down && (int)sw_mesh_peer_count(&a->node[i].m) == want) {
+        if (!a->node[i].down && (int)sw_mesh_peer_active_count(&a->node[i].m) == want) {
             ok++;
         }
     }
@@ -216,8 +216,10 @@ static void scenario_reset(void)
     for (int i = 0; i < 5; i++) {
         if (i != 2) {
             CHECK_INT(a.node[i].leaves, 1);
-            CHECK_INT(sw_mesh_peer_count(&a.node[i].m), 3);
-            CHECK(sw_mesh_peer_find(&a.node[i].m, a.node[2].mac) == NULL);
+            CHECK_INT(sw_mesh_peer_active_count(&a.node[i].m), 3);
+            const sw_peer_t *lp = sw_mesh_peer_find(&a.node[i].m, a.node[2].mac);
+            CHECK(lp != NULL && lp->state == SW_PEER_LOST);       /* lost, but still listed */
+            CHECK_INT(sw_mesh_peer_total(&a.node[i].m), 4);
         }
     }
     sim_boot_node(&a, 2);                                        /* back, with a restarted seq */
@@ -226,11 +228,11 @@ static void scenario_reset(void)
     for (int i = 0; i < 5; i++) {
         if (i != 2) {
             CHECK_INT(a.node[i].joins, 5);                       /* 4 at the start + 1 re-join */
-            CHECK_INT(sw_mesh_peer_count(&a.node[i].m), 4);
+            CHECK_INT(sw_mesh_peer_active_count(&a.node[i].m), 4);
             CHECK_INT(sw_mesh_peer_find(&a.node[i].m, a.node[2].mac)->lost, 0);
         }
     }
-    CHECK_INT(sw_mesh_peer_count(&a.node[2].m), 4);
+    CHECK_INT(sw_mesh_peer_active_count(&a.node[2].m), 4);
 
     /* a quick reset (inside the timeout): nobody leaves; the restarted seq is a resync, not a burst of "lost" frames */
     for (int i = 0; i < 5; i++) {
@@ -381,9 +383,9 @@ static void scenario_misc(void)
     other.swarm_id = 0x1234;
     CHECK(sw_mesh_set_config(&a.node[2].m, &other));
     sim_run(&a, 3000, 10);
-    CHECK_INT(sw_mesh_peer_count(&a.node[0].m), 1);
-    CHECK_INT(sw_mesh_peer_count(&a.node[1].m), 1);
-    CHECK_INT(sw_mesh_peer_count(&a.node[2].m), 0);
+    CHECK_INT(sw_mesh_peer_active_count(&a.node[0].m), 1);
+    CHECK_INT(sw_mesh_peer_active_count(&a.node[1].m), 1);
+    CHECK_INT(sw_mesh_peer_active_count(&a.node[2].m), 0);
     CHECK(sw_mesh_counters(&a.node[0].m)->rx_bad_swarm >= 5);
     CHECK(sw_mesh_counters(&a.node[2].m)->rx_bad_swarm >= 10);
 
@@ -404,7 +406,7 @@ static void scenario_misc(void)
     sim_run_feeding(&a, 10000, 10, 0, 50);
     for (int i = 0; i < 3; i++) {
         CHECK_INT(a.node[i].leaves, 0);
-        CHECK_INT(sw_mesh_peer_count(&a.node[i].m), 2);
+        CHECK_INT(sw_mesh_peer_active_count(&a.node[i].m), 2);
     }
     CHECK(a.node[1].states_from[0] >= 90 && a.node[1].states_from[0] <= 101);
     CHECK_INT(sw_mesh_counters(&a.node[1].m)->state_stale_skips, 0);
@@ -414,7 +416,7 @@ static void scenario_misc(void)
     start(&a);
     sim_run(&a, 5000, 10);
     CHECK_INT(sw_mesh_counters(&a.node[0].m)->tx_announce, 11);
-    CHECK_INT(sw_mesh_peer_count(&a.node[0].m), 0);
+    CHECK_INT(sw_mesh_peer_active_count(&a.node[0].m), 0);
 }
 
 void test_mesh_sim(void)

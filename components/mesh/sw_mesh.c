@@ -75,6 +75,39 @@ const sw_mesh_cfg_t *sw_mesh_config(const sw_mesh_t *m)
     return &m->cfg;
 }
 
+/* ------------------------------------------------------------------ duplicate-id reports */
+
+/* The (MAC, id) pairs already reported through on_dup_id. A duplicate's frames are ignored, so it has no table entry
+ * to hold a flag; this small ring does. The oldest pair is forgotten first (it would then be reported once more). */
+static bool dup_seen(const sw_mesh_t *m, const uint8_t *mac, const char *id)
+{
+    for (unsigned i = 0; i < SW_CFG_DUP_TRACK; i++) {
+        if (m->dup[i].used && sw_mac_equal(m->dup[i].mac, mac) && strcmp(m->dup[i].id, id) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void dup_add(sw_mesh_t *m, const uint8_t *mac, const char *id)
+{
+    sw_dup_t *d = &m->dup[m->dup_next];
+    m->dup_next = (uint8_t)((m->dup_next + 1u) % SW_CFG_DUP_TRACK);
+    d->used = true;
+    memcpy(d->mac, mac, SW_MAC_LEN);
+    strcpy(d->id, id);                 /* a valid id: at most SW_ID_MAX characters */
+}
+
+/* a frame from this MAC was accepted: it is no longer a duplicate of anybody */
+static void dup_forget_mac(sw_mesh_t *m, const uint8_t *mac)
+{
+    for (unsigned i = 0; i < SW_CFG_DUP_TRACK; i++) {
+        if (m->dup[i].used && sw_mac_equal(m->dup[i].mac, mac)) {
+            m->dup[i].used = false;
+        }
+    }
+}
+
 /* ------------------------------------------------------------------ tx */
 
 static bool tx_allowed(sw_mesh_t *m)
@@ -195,6 +228,26 @@ void sw_mesh_on_radio_rx(sw_mesh_t *m, const uint8_t src[SW_MAC_LEN], int8_t rss
     }
 
     uint32_t t = now(m);
+
+    /* Identity (contract 8.3). A frame from another MAC that carries the id of an ACTIVE peer, or our own id, is ignored
+     * (no join, no delivery) and reported once per (MAC, id). A lost peer's id is free to take over: the new MAC is a board
+     * swap, and the lost entry is forgotten. */
+    if (f.id[0] != '\0') {
+        bool ours = m->id[0] != '\0' && strcmp(f.id, m->id) == 0;
+        if (ours || sw_peers_find_id(&m->peers, f.id, src, true) != NULL) {
+            m->cnt.rx_dup_id++;                      /* the counter counts every frame; the sink hears it once */
+            if (!dup_seen(m, src, f.id)) {
+                dup_add(m, src, f.id);
+                if (m->sink != NULL && m->sink->on_dup_id != NULL) {
+                    m->sink->on_dup_id(m->sctx, src, f.id);
+                }
+            }
+            return;
+        }
+        sw_peers_drop_lost_id(&m->peers, f.id, src);
+    }
+    dup_forget_mac(m, src);
+
     sw_peers_rx_t r;
     if (!sw_peers_rx(&m->peers, &m->cfg, src, rssi, t, sw_air_in_stream(f.type, f.flags), f.seq, &r)) {
         m->cnt.rx_peers_full++;
@@ -216,8 +269,8 @@ void sw_mesh_on_radio_rx(sw_mesh_t *m, const uint8_t src[SW_MAC_LEN], int8_t rss
         }
     }
 
-    if (r.is_new) {
-        sw_peers_set_id(p, f.id, NULL);              /* a new peer joins with the id its first frame carries */
+    if (r.joined) {
+        sw_peers_set_id(p, f.id, NULL);              /* it joins with the id its frame carries */
         m->cnt.peer_joins++;
         refresh_candidate(m, t);
         if (m->sink != NULL && m->sink->on_peer_join != NULL) {
@@ -235,15 +288,6 @@ void sw_mesh_on_radio_rx(sw_mesh_t *m, const uint8_t src[SW_MAC_LEN], int8_t rss
 
     switch (f.type) {
     case SW_AIR_ANNOUNCE:
-        if (f.id[0] != '\0' && (strcmp(f.id, m->id) == 0 || sw_peers_find_id(&m->peers, f.id, src) != NULL)) {
-            m->cnt.rx_dup_id++;                      /* the counter counts every announce; the sink hears it once */
-            if (!p->dup_reported) {
-                p->dup_reported = true;              /* once per (MAC, id): cleared when the id changes or the peer leaves */
-                if (m->sink != NULL && m->sink->on_dup_id != NULL) {
-                    m->sink->on_dup_id(m->sctx, src, f.id);
-                }
-            }
-        }
         sw_timebase_on_announce(&m->tb, src, f.mesh_time_ms, (f.flags & SW_AIR_F_TIME_VALID) != 0, t);
         break;
     case SW_AIR_STATE:
@@ -294,7 +338,7 @@ bool sw_mesh_set_id(sw_mesh_t *m, const char *id)
         return false;
     }
     if (strcmp(m->id, id) != 0) {
-        sw_peers_clear_dup_reported(&m->peers);     /* our id is one side of every duplicate verdict */
+        memset(m->dup, 0, sizeof m->dup);           /* our id is one side of every duplicate verdict: judge afresh */
     }
     strcpy(m->id, id);     /* length checked by sw_air_id_valid: at most SW_ID_MAX characters */
     return true;
@@ -345,8 +389,9 @@ sw_mesh_err_t sw_mesh_send(sw_mesh_t *m, const uint8_t dst[SW_MAC_LEN], const ui
     if (len > SW_AIR_PAYLOAD_MAX) {
         return SW_MESH_E_TOO_BIG;
     }
-    if (sw_peers_find(&m->peers, dst) == NULL) {
-        return SW_MESH_E_NO_PEER;
+    const sw_peer_t *peer = sw_peers_lookup(&m->peers, dst);
+    if (peer == NULL || peer->state != SW_PEER_ACTIVE) {
+        return SW_MESH_E_NO_PEER;                   /* unknown, or lost (it stays in the table, but nobody answers) */
     }
     if (!tx_allowed(m)) {
         return SW_MESH_E_NO_ID;
@@ -399,9 +444,14 @@ sw_mesh_err_t sw_mesh_broadcast(sw_mesh_t *m, const uint8_t *payload, size_t len
     return SW_MESH_OK;
 }
 
-unsigned sw_mesh_peer_count(const sw_mesh_t *m)
+unsigned sw_mesh_peer_total(const sw_mesh_t *m)
 {
     return m->peers.count;
+}
+
+unsigned sw_mesh_peer_active_count(const sw_mesh_t *m)
+{
+    return m->peers.active;
 }
 
 const sw_peer_t *sw_mesh_peer_at(const sw_mesh_t *m, unsigned n)
@@ -416,7 +466,13 @@ const sw_peer_t *sw_mesh_peer_find(const sw_mesh_t *m, const uint8_t mac[SW_MAC_
 
 const sw_peer_t *sw_mesh_peer_find_id(const sw_mesh_t *m, const char *id)
 {
-    return sw_peers_find_id(&m->peers, id, NULL);
+    return sw_peers_find_id(&m->peers, id, NULL, true);
+}
+
+uint32_t sw_mesh_peer_age_ms(const sw_mesh_t *m, const sw_peer_t *p)
+{
+    int32_t age = tdiff(now(m), p->last_seen_ms);
+    return age < 0 ? 0u : (uint32_t)age;
 }
 
 const sw_mesh_counters_t *sw_mesh_counters(const sw_mesh_t *m)

@@ -284,10 +284,13 @@ static void status_line(sw_mesh_t *m)
         return;                              /* cannot happen with the sizes above; never emit broken JSON */
     }
     bool first = true;
-    for (unsigned i = 0; i < sw_mesh_peer_count(m); i++) {
+    for (unsigned i = 0; i < sw_mesh_peer_total(m); i++) {
         const sw_peer_t *p = sw_mesh_peer_at(m, i);
         if (p == NULL) {
             break;
+        }
+        if (p->state != SW_PEER_ACTIVE) {
+            continue;                        /* the test tool lists the peers that are on the air now */
         }
         const pstat_t *ps = ps_get(p->mac);
         char pm[18];

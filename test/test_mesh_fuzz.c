@@ -205,17 +205,29 @@ static const sw_mesh_sink_t ZSINK = {z_join, z_leave, z_id, z_msg, z_state, z_du
 
 static void check_table(const sw_mesh_t *m)
 {
-    unsigned used = 0;
+    unsigned used = 0, active = 0;
     for (unsigned i = 0; i < SW_PEERS_MAX; i++) {
-        if (m->peers.e[i].used) {
+        const sw_peer_t *p = &m->peers.e[i];
+        if (p->used) {
             used++;
-            CHECK(sw_air_id_valid(m->peers.e[i].id));
-            CHECK(!sw_mac_equal(m->peers.e[i].mac, m->own));
+            CHECK(p->state == SW_PEER_ACTIVE || p->state == SW_PEER_LOST);
+            CHECK(sw_air_id_valid(p->id));
+            CHECK(!sw_mac_equal(p->mac, m->own));
+            if (p->state == SW_PEER_ACTIVE) {
+                active++;
+                /* contract 8.3: two ACTIVE peers never share an id (the second one is ignored) */
+                for (unsigned j = i + 1; j < SW_PEERS_MAX; j++) {
+                    const sw_peer_t *q = &m->peers.e[j];
+                    CHECK(!(q->used && q->state == SW_PEER_ACTIVE && p->id[0] != '\0' && strcmp(p->id, q->id) == 0));
+                }
+            }
         }
     }
     CHECK_INT(used, m->peers.count);
+    CHECK_INT(active, m->peers.active);
     CHECK(m->peers.count <= SW_PEERS_MAX);
-    CHECK_INT(sw_mesh_peer_count(m), used);
+    CHECK_INT(sw_mesh_peer_total(m), used);
+    CHECK_INT(sw_mesh_peer_active_count(m), active);
     for (unsigned i = 0; i < used; i++) {
         CHECK(sw_mesh_peer_at(m, i) != NULL);
     }
@@ -323,7 +335,7 @@ static void fuzz_engine(void)
     const sw_mesh_counters_t *k = sw_mesh_counters(&m);
     (void)k;
     printf("  engine: %ld rx calls, %u frames sent, %u sink events, %u peers at the end\n", fuzz_iterations,
-           (unsigned)z.sends, (unsigned)z.events, sw_mesh_peer_count(&m));
+           (unsigned)z.sends, (unsigned)z.events, sw_mesh_peer_active_count(&m));
     CHECK(z.events > 1000);
     CHECK(z.sends > 1000);
     (void)rx_calls;
@@ -355,7 +367,7 @@ static void fuzz_accounting(void)
     }
     const sw_mesh_counters_t *k = sw_mesh_counters(&m);
     unsigned long sum = (unsigned long)k->rx_ok + k->rx_own + k->rx_bad_len + k->rx_bad_swarm + k->rx_bad_version +
-                        k->rx_bad_type + k->rx_bad_id + k->rx_bad_payload + k->rx_peers_full;
+                        k->rx_bad_type + k->rx_bad_id + k->rx_bad_payload + k->rx_peers_full + k->rx_dup_id;
     CHECK_INT(sum, calls);
     CHECK(k->rx_peers_full > 0);
     CHECK(k->peer_joins > 0 && k->peer_leaves > 0);
