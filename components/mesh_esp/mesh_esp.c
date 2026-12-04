@@ -340,7 +340,7 @@ static void do_cmd(const cmd_item_t *c)
         ok = sw_mesh_set_id(&s_mesh, (const char *)c->data);
         break;
     case CMD_SET_STATE:
-        ok = sw_mesh_set_state(&s_mesh, c->data, c->len);
+        ok = sw_mesh_set_state(&s_mesh, c->data, c->len) == SW_MESH_OK;
         break;
     case CMD_SEND:
         ok = sw_mesh_send(&s_mesh, c->mac, c->data, c->len, NULL) == SW_MESH_OK;

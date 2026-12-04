@@ -312,9 +312,9 @@ static void test_state(void)
     CHECK_INT(f.nsent, 1);                              /* no state set: nothing advertised */
     CHECK_INT(sw_mesh_counters(&m)->state_stale_skips, 0);
 
-    CHECK(!sw_mesh_set_state(&m, blob, SW_AIR_STATE_MAX + 1));
-    CHECK(!sw_mesh_set_state(&m, NULL, 5));
-    CHECK(sw_mesh_set_state(&m, blob, SW_AIR_STATE_MAX));       /* the biggest blob fits one frame */
+    CHECK_INT(sw_mesh_set_state(&m, blob, SW_AIR_STATE_MAX + 1), SW_MESH_E_TOO_BIG);
+    CHECK_INT(sw_mesh_set_state(&m, NULL, 5), SW_MESH_E_ARG);
+    CHECK_INT(sw_mesh_set_state(&m, blob, SW_AIR_STATE_MAX), SW_MESH_OK);       /* the biggest blob fits one frame */
     CHECK(sw_mesh_state_fresh(&m));
     f.now += 30;
     sw_mesh_set_state(&m, blob, 20);
@@ -392,10 +392,61 @@ static void test_state(void)
     }
     CHECK(sw_mesh_counters(&m)->tx_state >= 8 && sw_mesh_counters(&m)->tx_state <= 10);   /* 3 Hz x 3 s */
     c.tx_requires_id = true;
-    fk_start(&f, &m, &c);                               /* state ready but no id: blocked and counted */
-    sw_mesh_set_state(&m, blob, 3);
+    fk_start(&f, &m, &c);                               /* no id: the state is refused (and counted), nothing goes out */
+    CHECK_INT(sw_mesh_set_state(&m, blob, 3), SW_MESH_E_NO_ID);
+    CHECK(!sw_mesh_state_fresh(&m));
     run_ticks(&f, &m, 500, 10);
     CHECK_INT(f.nsent, 0);
+    CHECK(sw_mesh_counters(&m)->tx_blocked_no_id > 0);
+}
+
+/* Contract 8.3 with the contract defaults: a drone with id "" says nothing; send, broadcast and set_state fail
+ * with SW_MESH_E_NO_ID; as soon as the id is set the mesh talks at the contract pace (announce 1 s, state 5 Hz). */
+static void test_empty_id_silence(void)
+{
+    sw_mesh_cfg_t c;
+    sw_mesh_cfg_default(&c);
+    CHECK(c.tx_requires_id);
+    sw_mesh_t m;
+    fk_t f;
+    uint8_t buf[SW_AIR_FRAME_MAX];
+    const uint8_t blob[4] = {1, 2, 3, 4};
+    fk_start(&f, &m, &c);
+    CHECK_STR(sw_mesh_get_id(&m), "");
+    run_ticks(&f, &m, 5000, 10);
+    CHECK_INT(f.nsent, 0);                                          /* no announce */
+    CHECK_INT(sw_mesh_counters(&m)->tx_announce, 0);
+    CHECK(sw_mesh_counters(&m)->tx_blocked_no_id >= 4);             /* it wanted to, once a second */
+
+    size_t n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "DRONE_2", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -55, buf, n);                   /* we hear peers while silent */
+    CHECK_INT(f.joins, 1);
+    CHECK_INT(sw_mesh_send(&m, PEER_A, blob, 4, NULL), SW_MESH_E_NO_ID);
+    CHECK_INT(sw_mesh_broadcast(&m, blob, 4, NULL), SW_MESH_E_NO_ID);
+    CHECK_INT(sw_mesh_set_state(&m, blob, 4), SW_MESH_E_NO_ID);
+    CHECK_INT(sw_mesh_set_state(&m, NULL, 0), SW_MESH_E_NO_ID);
+    run_ticks(&f, &m, 2000, 10);
+    CHECK_INT(f.nsent, 0);
+
+    CHECK(sw_mesh_set_id(&m, "DRONE_1"));                           /* the id arrives: now it talks */
+    CHECK_INT(sw_mesh_set_state(&m, blob, 4), SW_MESH_OK);
+    for (int i = 0; i < 200; i++) {                                 /* 2 s, the Pi repeating set_state every 100 ms */
+        if (i % 10 == 0) {
+            sw_mesh_set_state(&m, blob, 4);
+        }
+        run_ticks(&f, &m, 10, 10);
+    }
+    CHECK(sw_mesh_counters(&m)->tx_announce >= 2 && sw_mesh_counters(&m)->tx_announce <= 3);
+    CHECK(sw_mesh_counters(&m)->tx_state >= 9 && sw_mesh_counters(&m)->tx_state <= 11);   /* 5 Hz x 2 s */
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 1, "DRONE_2", 0, NULL, 0);     /* it was silent for > 3 s: it is back */
+    sw_mesh_on_radio_rx(&m, PEER_A, -55, buf, n);
+    CHECK_INT(sw_mesh_send(&m, PEER_A, blob, 4, NULL), SW_MESH_OK);
+    CHECK_INT(sw_mesh_broadcast(&m, blob, 4, NULL), SW_MESH_OK);
+    CHECK(sw_mesh_set_id(&m, ""));                                  /* the id is cleared again: silence again */
+    int sent = f.nsent;
+    CHECK_INT(sw_mesh_broadcast(&m, blob, 4, NULL), SW_MESH_E_NO_ID);
+    run_ticks(&f, &m, 3000, 10);
+    CHECK_INT(f.nsent, sent);
 }
 
 /* the biggest frames with the longest id: air version 2 puts the sender id in every header */
@@ -412,7 +463,7 @@ static void test_size_limits(void)
     CHECK(sw_mesh_set_id(&m, "ABCDEFGHIJKLMNOP"));
 
     /* STATE carrying the contract's biggest `data` (180 bytes) = 24 + 2 + 180 = 206 bytes on air, 44 bytes of room left */
-    CHECK(sw_mesh_set_state(&m, pl, SW_AIR_DATA_MAX));
+    CHECK_INT(sw_mesh_set_state(&m, pl, SW_AIR_DATA_MAX), SW_MESH_OK);
     sw_mesh_tick(&m);
     sw_mesh_tick(&m);
     CHECK_INT(sw_air_decode(f.last, f.last_len, SW, &d), SW_AIR_OK);
@@ -422,11 +473,11 @@ static void test_size_limits(void)
     CHECK_STR(d.id, "ABCDEFGHIJKLMNOP");
 
     /* the biggest state and message the engine accepts fill exactly the 250 bytes ESP-NOW allows */
-    CHECK(sw_mesh_set_state(&m, pl, SW_AIR_STATE_MAX));
+    CHECK_INT(sw_mesh_set_state(&m, pl, SW_AIR_STATE_MAX), SW_MESH_OK);
     f.now += 200;
     sw_mesh_tick(&m);
     CHECK_INT(f.last_len, SW_AIR_FRAME_MAX);
-    CHECK(!sw_mesh_set_state(&m, pl, SW_AIR_STATE_MAX + 1));
+    CHECK_INT(sw_mesh_set_state(&m, pl, SW_AIR_STATE_MAX + 1), SW_MESH_E_TOO_BIG);
     CHECK_INT(sw_mesh_broadcast(&m, pl, SW_AIR_PAYLOAD_MAX, NULL), SW_MESH_OK);
     CHECK_INT(f.last_len, SW_AIR_FRAME_MAX);
     CHECK_INT(sw_mesh_broadcast(&m, pl, SW_AIR_PAYLOAD_MAX + 1, NULL), SW_MESH_E_TOO_BIG);
@@ -860,6 +911,7 @@ void test_mesh_engine(void)
     test_tx();
     test_state();
     test_size_limits();
+    test_empty_id_silence();
     test_send_api();
     test_rx();
     test_dup_id_once();

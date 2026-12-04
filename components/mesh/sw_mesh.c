@@ -305,21 +305,27 @@ const char *sw_mesh_get_id(const sw_mesh_t *m)
     return m->id;
 }
 
-bool sw_mesh_set_state(sw_mesh_t *m, const uint8_t *blob, size_t len)
+sw_mesh_err_t sw_mesh_set_state(sw_mesh_t *m, const uint8_t *blob, size_t len)
 {
-    if (len > SW_AIR_STATE_MAX || (len > 0 && blob == NULL)) {
-        return false;
+    if (len > 0 && blob == NULL) {
+        return SW_MESH_E_ARG;
+    }
+    if (len > SW_AIR_STATE_MAX) {
+        return SW_MESH_E_TOO_BIG;
+    }
+    if (!tx_allowed(m)) {
+        return SW_MESH_E_NO_ID;                     /* contract 8.3: no id, no mesh traffic and no state to keep */
     }
     if (len == 0) {
         m->state_valid = false;
         m->state_len = 0;
-        return true;
+        return SW_MESH_OK;
     }
     memcpy(m->state, blob, len);
     m->state_len = (uint16_t)len;
     m->state_valid = true;
     m->state_set_ms = now(m);
-    return true;
+    return SW_MESH_OK;
 }
 
 bool sw_mesh_state_fresh(const sw_mesh_t *m)

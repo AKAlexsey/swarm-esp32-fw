@@ -29,7 +29,7 @@
  *
  * Size budget: the limits below are the ones that hold for the longest id (16 characters), so a frame never
  * overflows 250 bytes whatever the sender's id is. The contract limit of 180 bytes of `data` (SW_AIR_DATA_MAX)
- * fits with 46 bytes to spare: STATE = 24 + 2 + 180 = 206 bytes. */
+ * fits with 44 bytes to spare: STATE = 24 + 2 + 180 = 206 bytes. */
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>

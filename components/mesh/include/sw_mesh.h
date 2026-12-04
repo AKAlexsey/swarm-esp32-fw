@@ -69,7 +69,7 @@ typedef enum {
     SW_MESH_E_ARG,
     SW_MESH_E_NO_PEER,   /* unicast to a MAC that is not a live peer (unknown, or it left) */
     SW_MESH_E_TOO_BIG,
-    SW_MESH_E_NO_ID,     /* tx_requires_id and our id is empty */
+    SW_MESH_E_NO_ID,     /* tx_requires_id and our id is empty (contract 8.3: the Pi sees bad_arg, field "id") */
     SW_MESH_E_RADIO      /* radio_send returned false */
 } sw_mesh_err_t;
 
@@ -113,8 +113,9 @@ void sw_mesh_tick(sw_mesh_t *m);
 bool sw_mesh_set_id(sw_mesh_t *m, const char *id);
 const char *sw_mesh_get_id(const sw_mesh_t *m);
 /* The Pi's latest state. 0..SW_AIR_STATE_MAX bytes; len 0 clears it (nothing is broadcast). Each call restarts the
- * state age. False if too long. */
-bool sw_mesh_set_state(sw_mesh_t *m, const uint8_t *blob, size_t len);
+ * state age. SW_MESH_E_ARG (NULL blob), SW_MESH_E_TOO_BIG, SW_MESH_E_NO_ID (tx_requires_id and our id is empty: nothing
+ * is stored); the contract limit of 180 bytes (SW_AIR_DATA_MAX) is the UART layer's to enforce. */
+sw_mesh_err_t sw_mesh_set_state(sw_mesh_t *m, const uint8_t *blob, size_t len);
 bool sw_mesh_state_fresh(const sw_mesh_t *m);          /* a state exists and is not older than state_max_age_ms */
 
 /* Unicast to a live peer. seq_out (may be NULL) gets the unicast counter value the frame carries. */
