@@ -11,10 +11,11 @@ SIMPID=""
 stop_sim() { if [ -n "$SIMPID" ]; then kill "$SIMPID" 2>/dev/null; wait "$SIMPID" 2>/dev/null; SIMPID=""; fi; }
 trap 'stop_sim; rm -rf "$TMP"' EXIT
 head -c 300000 /dev/urandom > "$TMP/image.bin"
+mkfifo "$TMP/ctl"
 
 start_sim() {
     stop_sim
-    $SIM --deadline-ms "${1:-30000}" "${@:2}" > "$TMP/sim.out" 2> "$TMP/sim.err" &
+    $SIM --deadline-ms "${1:-30000}" --ctl "$TMP/ctl" "${@:2}" > "$TMP/sim.out" 2> "$TMP/sim.err" &
     SIMPID=$!
     for _ in $(seq 50); do grep -q '^PTY ' "$TMP/sim.out" && break; sleep 0.1; done
     PORT=$(sed -n 's/^PTY //p' "$TMP/sim.out")
@@ -32,13 +33,38 @@ run_must_fail() { local name=$1; shift; if "$@" > "$TMP/out.txt" 2>&1; then echo
                   else echo "FAIL  $name (failed for another reason)"; tail -8 "$TMP/out.txt" | sed 's/^/      /'; fail=1; fi; }
 run_must_fail "smoke FAILS on an injected log line" $PY tools/smoke.py --port "$PORT" --reset none --reboot-hello
 run "smoke banner classifier (unit tests)" $PY test/test_smoke_banner.py
+# From here on the device has an id: it announces and the two simulated peers (SIM1, SIM2) talk to it all the time, so every
+# OTA below runs with the mesh busy (and is paused by it, contract 8.2a).
 for f in none dup skip bad-crc; do
-    start_sim; run "ota_send --fault $f @460800 chunk 1024" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --baud 460800 --chunk 1024 --fault $f
+    start_sim 30000 --id DRONE_1; run "ota_send --fault $f @460800 chunk 1024" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --baud 460800 --chunk 1024 --fault $f
 done
-start_sim; run "ota_send good @921600 chunk 4096" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --baud 921600 --chunk 4096
-start_sim; run "ota_send good @115200 chunk 256 (no baud switch)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --baud 115200 --chunk 256
-start_sim; run "ota_send --fault corrupt (sha256 reject, old fw keeps running)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --fault corrupt
-start_sim; run "ota_send --fault abort (mid-transfer)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --fault abort
-start_sim; run "ota_send --fault silence (10 s timeout, error sent at 115200)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --fault silence
-start_sim 4000; run "ota_send --no-confirm (rollback after the deadline)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --no-confirm --rollback-wait 8
+start_sim 30000 --id DRONE_1; run "ota_send good @921600 chunk 4096" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --baud 921600 --chunk 4096
+start_sim 30000 --id DRONE_1; run "ota_send good @115200 chunk 256 (no baud switch)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --baud 115200 --chunk 256
+start_sim 30000 --id DRONE_1; run "ota_send --fault corrupt (sha256 reject, old fw keeps running)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --fault corrupt
+start_sim 30000 --id DRONE_1; run "ota_send --fault abort (mid-transfer)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --fault abort
+start_sim 30000 --id DRONE_1; run "ota_send --fault silence (10 s timeout, error sent at 115200)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --fault silence
+start_sim 4000 --id DRONE_1; run "ota_send --no-confirm (rollback after the deadline)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --no-confirm --rollback-wait 8
+
+# ---- protocol v2 (contract section 8): the real adapter and engine behind the pty, two simulated peers on a simulated air
+run "smoke_v2 tool tests (fake UART)" $PY test/test_smoke_v2.py
+start_sim 120000; run "smoke_v2: empty id, mesh_config, send/sent, set_state, peers, status, lost/joined, dup_id, hostile payloads" \
+    $PY tools/smoke_v2.py --port "$PORT" --reset none --expect-empty-id --sim-peers2 --sim-ctl "$TMP/ctl"
+start_sim 120000 --id DRONE_1; run "smoke_v2: OTA begin/abort/timeout pause the mesh and it resumes (peers talking)" \
+    $PY tools/smoke_v2.py --port "$PORT" --reset none --sim-peers2 --ota-pause
+# the full-image transfer again with the mesh running, then v1 and v2 checks on the same device after it
+start_sim 120000 --id DRONE_1; run "ota_send then smoke + smoke_v2 on the same device (mesh resumes after a full OTA reboot)" \
+    bash -c "$PY tools/ota_send.py --port $PORT --image $TMP/image.bin --baud 921600 --chunk 4096 && $PY tools/smoke.py --port $PORT --reset none && $PY tools/smoke_v2.py --port $PORT --reset none --sim-peers2"
+
+# ---- the Pi-side tool, unmodified, against the same device with the mesh talking (read-only use of the Pi repo)
+PIAPP=${PIAPP:-/home/akalexsey/AI_Projects/Swarm_Intelligence/app}
+if [ -f "$PIAPP/swarm/esp32/cli.py" ]; then
+    start_sim 120000 --id DRONE_1 --release-slave
+    run "esp32ctl (Pi repo): info, ping, set-id, flash, info against hostsim with mesh traffic" bash -c "cd $PIAPP && export PYTHONDONTWRITEBYTECODE=1 \
+        && python3 -m swarm.esp32.cli --port $PORT --no-gpio info && python3 -m swarm.esp32.cli --port $PORT --no-gpio ping \
+        && python3 -m swarm.esp32.cli --port $PORT --no-gpio set-id DRONE_9 \
+        && python3 -m swarm.esp32.cli --port $PORT --no-gpio flash $TMP/image.bin \
+        && python3 -m swarm.esp32.cli --port $PORT --no-gpio info | grep -q 'id: *DRONE_9'"
+else
+    echo "SKIP  esp32ctl: $PIAPP not found (set PIAPP)"
+fi
 exit $fail

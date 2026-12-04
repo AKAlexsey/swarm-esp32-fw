@@ -2,10 +2,19 @@
  * slots, NVS id, pending-verify and the 30 s rollback. It lets tools/smoke.py and tools/ota_send.py be exercised
  * on the laptop without any serial hardware. Not part of the firmware.
  *
- *   build/hostsim [--deadline-ms N] [--rom-banner] [--stray TEXT]
+ *   build/hostsim [--deadline-ms N] [--rom-banner] [--stray TEXT] [--ctl FIFO] [--no-peers] [--id NAME] [--release-slave]
  *                                       prints "PTY /dev/pts/N" on stdout, then serves until killed
  *   --rom-banner   print the ROM boot lines before `hello` on every reboot (not on the first boot: no client yet)
  *   --stray TEXT   print TEXT + newline every 250 ms from 0.5 s after start (an injected log line: smoke.py must FAIL)
+ *   --id NAME      start with this drone id in NVS (default: none, so the mesh is silent until set_id)
+ *   --release-slave  do not keep a slave open (esp32ctl refuses a port that another process holds open); output is lost while
+ *                  no client is connected
+ *   --ctl FIFO     read test controls from this FIFO (one command per line, see ctl_line()); --no-peers: an empty air
+ *
+ * UART v2: the session runs the REAL adapter (components/link/sw_mesh_uart.c) on a real engine (components/mesh), on a
+ * simulated air with two simulated peers, SIM1 and SIM2 (real engines too). Everything runs in this one thread; the lines the
+ * adapter queues are written to the pty at the pace of the UART (10 bits per byte at the current baud rate) by the same
+ * loop that would be the link task. The mesh is paused during an OTA exactly as on the ESP32.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -19,6 +28,8 @@
 #include <unistd.h>
 
 #include "sha256.h"
+#include "sw_mesh.h"
+#include "sw_mesh_uart.h"
 #include "sw_session.h"
 
 #define SLOT_SIZE 0x1F0000u
@@ -53,6 +64,7 @@ typedef struct {
 
 static sim_t G;
 static sw_session_t S;
+static sw_mesh_t DUT;                 /* the device's mesh engine (UART v2) */
 
 static uint64_t ns_now(void)
 {
@@ -93,7 +105,13 @@ static void h_ident(void *c, sw_ident_t *o)
     o->ota_pending = G.pending;
     snprintf(o->reset, sizeof o->reset, "%s", G.reset);
 }
-static bool h_set_id(void *c, const char *id) { (void)c; snprintf(G.id, sizeof G.id, "%s", id); return true; }
+static bool h_set_id(void *c, const char *id)
+{
+    (void)c;
+    snprintf(G.id, sizeof G.id, "%s", id);
+    sw_mesh_set_id(&DUT, id);
+    return true;
+}
 static void h_reboot(void *c) { (void)c; G.want_reboot = true; }
 static uint32_t h_part(void *c) { (void)c; return SLOT_SIZE; }
 static bool h_pending(void *c) { (void)c; return G.pending; }
@@ -128,6 +146,222 @@ static void h_sstart(void *c) { (void)c; t_sha256_init(&G.sha); }
 static void h_supd(void *c, const uint8_t *d, size_t n) { (void)c; t_sha256_update(&G.sha, d, n); }
 static void h_sfin(void *c, char o[65]) { (void)c; t_sha256_hex(&G.sha, o); }
 
+
+/* ------------------------------------------------------------------ simulated air: the device (node 0) and two peers */
+
+#define NODES 3
+#define AIR_MAX 128
+typedef struct {
+    uint32_t at;
+    int      from, to;                 /* node indexes; to < 0: a send status for `from` */
+    bool     ok;
+    uint16_t len;
+    uint8_t  data[SW_AIR_FRAME_MAX];
+    uint8_t  dst[SW_MAC_LEN];
+} flight_t;
+
+typedef struct {
+    sw_mesh_t m;
+    uint8_t   mac[SW_MAC_LEN];
+    char      name[8];
+    bool      silent;
+    uint32_t  next_state_ms;
+    unsigned  n;
+} peer_t;
+
+static sw_mesh_uart_t  MU;
+static peer_t          PEER[2];
+static flight_t        AIR[AIR_MAX];
+static int             nair;
+static bool            peers_enabled = true, noack;
+static uint8_t         chan_dut = 1;               /* the device's radio channel; the simulated peers stay on channel 1 */
+static int             power_dbm = 7;              /* read-back of the device's TX power */
+static uint64_t        tx_busy_until_ns;
+static uint64_t        proc_ns0;
+static const uint8_t   DUT_MAC[SW_MAC_LEN] = {0x02, 0, 0, 0, 0, 0x01};
+
+static uint32_t abs_ms(void) { return (uint32_t)((ns_now() - proc_ns0) / 1000000ull) + 5000u; }
+static uint32_t node_now(void *c) { (void)c; return abs_ms(); }
+
+static const uint8_t *node_mac(int i) { return i == 0 ? DUT_MAC : PEER[i - 1].mac; }
+static bool node_silent(int i) { return i != 0 && PEER[i - 1].silent; }
+static uint8_t node_chan(int i) { return i == 0 ? chan_dut : 1; }
+
+static void air_put(uint32_t at, int from, int to, bool ok, const uint8_t *buf, size_t len, const uint8_t *dst)
+{
+    if (nair >= AIR_MAX) return;
+    flight_t *f = &AIR[nair++];
+    memset(f, 0, sizeof *f);
+    f->at = at; f->from = from; f->to = to; f->ok = ok; f->len = (uint16_t)len;
+    if (len) memcpy(f->data, buf, len);
+    if (dst) memcpy(f->dst, dst, SW_MAC_LEN);
+}
+
+static bool node_send(int from, const uint8_t *dst, const uint8_t *buf, size_t len)
+{
+    uint32_t t = abs_ms();
+    int heard = 0;
+    for (int j = 0; j < NODES; j++) {
+        if (j == from || (dst != NULL && memcmp(dst, node_mac(j), SW_MAC_LEN) != 0)) continue;
+        if (node_silent(j) || node_silent(from) || node_chan(j) != node_chan(from) || (!peers_enabled && (j > 0 || from > 0))) continue;
+        air_put(t + 3, from, j, true, buf, len, NULL);
+        heard++;
+    }
+    bool ok = dst == NULL || (heard > 0 && !(from == 0 && noack));
+    static const uint8_t bc[SW_MAC_LEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    air_put(t + 5, from, -1, ok, NULL, 0, dst != NULL ? dst : bc);
+    return true;
+}
+static bool dut_send(void *c, const uint8_t *dst, const uint8_t *buf, size_t len) { (void)c; return node_send(0, dst, buf, len); }
+static bool peer_send(void *c, const uint8_t *dst, const uint8_t *buf, size_t len)
+{
+    peer_t *p = c;
+    return node_send(1 + (int)(p - PEER), dst, buf, len);
+}
+static void dut_mac(void *c, uint8_t out[SW_MAC_LEN]) { (void)c; memcpy(out, DUT_MAC, SW_MAC_LEN); }
+static void peer_mac(void *c, uint8_t out[SW_MAC_LEN]) { memcpy(out, ((peer_t *)c)->mac, SW_MAC_LEN); }
+static const sw_mesh_hal_t DUT_HAL = {dut_send, now_ms, dut_mac};
+static const sw_mesh_hal_t PEER_HAL = {peer_send, node_now, peer_mac};
+
+static void air_step(void)
+{
+    uint32_t t = abs_ms();
+    for (;;) {
+        int best = -1;
+        for (int k = 0; k < nair; k++) {
+            if ((int32_t)(t - AIR[k].at) >= 0 && (best < 0 || (int32_t)(AIR[best].at - AIR[k].at) > 0)) best = k;
+        }
+        if (best < 0) break;
+        flight_t f = AIR[best];
+        memmove(&AIR[best], &AIR[best + 1], (size_t)(nair - best - 1) * sizeof AIR[0]);
+        nair--;
+        if (f.to < 0) {                                          /* the status of a frame `from` sent */
+            if (f.from == 0) sw_mesh_on_send_status(&DUT, f.dst, f.ok);
+            else sw_mesh_on_send_status(&PEER[f.from - 1].m, f.dst, f.ok);
+        } else if (node_silent(f.to) || node_chan(f.to) != node_chan(f.from)) {
+            continue;
+        } else if (f.to == 0) {
+            int8_t rssi = (int8_t)(-50 - 5 * f.from);
+            sw_mesh_uart_radio_rx(&MU, node_mac(f.from), rssi, f.data, f.len);
+        } else {
+            int8_t rssi = (int8_t)(-50 - 5 * (f.from > f.to ? f.from - f.to : f.to - f.from));
+            sw_mesh_on_radio_rx(&PEER[f.to - 1].m, node_mac(f.from), rssi, f.data, f.len);
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        peer_t *p = &PEER[i];
+        if (!peers_enabled || p->silent) continue;
+        if ((int32_t)(t - p->next_state_ms) >= 0) {              /* each peer reports a state, 5 times a second */
+            char blob[48];
+            int n = snprintf(blob, sizeof blob, "{\"sim\":\"%s\",\"n\":%u}", p->name, p->n++);
+            sw_mesh_set_state(&p->m, (const uint8_t *)blob, (size_t)n);
+            p->next_state_ms = t + 200;
+        }
+        sw_mesh_tick(&p->m);
+    }
+}
+
+static void peers_init(void)
+{
+    sw_mesh_cfg_t cfg;
+    sw_mesh_cfg_default(&cfg);
+    for (int i = 0; i < 2; i++) {
+        peer_t *p = &PEER[i];
+        memset(p, 0, sizeof *p);
+        snprintf(p->name, sizeof p->name, "SIM%c", (char)('1' + i));
+        uint8_t mac[SW_MAC_LEN] = {0x02, 0, 0, 0, 0, (uint8_t)(0x51 + i)};
+        memcpy(p->mac, mac, SW_MAC_LEN);
+        sw_mesh_init(&p->m, &cfg, &PEER_HAL, p, NULL, NULL);
+        sw_mesh_set_id(&p->m, p->name);
+    }
+}
+
+/* the ESP32 driver's TX power levels in quarter dBm: a request is rounded down to one of them, 8 dBm reads back as 7 */
+static int quantised_dbm(unsigned dbm)
+{
+    static const int lv[] = {8, 20, 28, 34, 44, 52, 56, 60, 66, 72, 80};
+    int q = (int)dbm * 4, best = lv[0];
+    for (unsigned i = 0; i < sizeof lv / sizeof lv[0]; i++) if (lv[i] <= q) best = lv[i];
+    return best / 4;
+}
+static bool u_configure(void *c, const sw_mesh_cfg_t *cfg) { (void)c; chan_dut = cfg->channel; power_dbm = quantised_dbm(cfg->tx_power_dbm); return true; }
+static int u_power(void *c) { (void)c; return power_dbm; }
+static const sw_mesh_uart_hal_t U_HAL = {NULL, NULL, u_configure, u_power, NULL};
+
+static bool l_cmd(void *c, const sw_cmd_t *cmd) { (void)c; return sw_mesh_uart_submit(&MU, cmd); }
+static void l_pause(void *c, bool p) { (void)c; sw_mesh_uart_pause(&MU, p); }
+static const sw_mesh_link_t LINK = {l_cmd, l_pause};
+
+static int from_hex(const char *h, uint8_t *out, size_t cap)
+{
+    size_t n = strlen(h) / 2;
+    if (n > cap) return -1;
+    for (size_t i = 0; i < n; i++) { unsigned v; if (sscanf(h + 2 * i, "%2x", &v) != 1) return -1; out[i] = (uint8_t)v; }
+    return (int)n;
+}
+
+/* test controls, one per line on the --ctl FIFO:
+ *   silent SIM1 1|0        the peer stops transmitting and hearing (and starts again)
+ *   noack 1|0              the device's unicast frames get no MAC ACK
+ *   id SIM2 NAME           the peer announces under another id (a duplicate id when NAME is an active peer's)
+ *   msg SIM1 uni|bcast HEX the peer sends this raw payload (hex) as a message to the device (invalid JSON is allowed)
+ *   state SIM1 HEX         the peer broadcasts this raw state blob once */
+static void ctl_line(char *l)
+{
+    char a[16] = "", b[16] = "", c[600] = "", h[600] = "";
+    int n = sscanf(l, "%15s %15s %599s %599s", a, b, c, h);
+    peer_t *p = (n >= 2 && strncmp(b, "SIM", 3) == 0 && (b[3] == '1' || b[3] == '2')) ? &PEER[b[3] - '1'] : NULL;
+    if (strcmp(a, "silent") == 0 && p && n >= 3) p->silent = c[0] == '1';
+    else if (strcmp(a, "noack") == 0 && n >= 2) noack = b[0] == '1';
+    else if (strcmp(a, "id") == 0 && p && n >= 3) sw_mesh_set_id(&p->m, c);
+    else if ((strcmp(a, "msg") == 0 || strcmp(a, "state") == 0) && p) {
+        bool msg = a[0] == 'm';
+        const char *hex = msg ? h : c;
+        uint8_t pl[SW_AIR_PAYLOAD_MAX];
+        int len = from_hex(hex, pl, sizeof pl);
+        if (len < 0 || (msg && n < 4)) { fprintf(stderr, "[sim] bad ctl line: %s\n", l); return; }
+        uint8_t buf[SW_AIR_FRAME_MAX];
+        sw_air_frame_t f;
+        memset(&f, 0, sizeof f);
+        strcpy(f.id, sw_mesh_get_id(&p->m));
+        bool uni = msg && c[0] == 'u';
+        f.seq = sw_mesh_next_seq(&p->m, uni);
+        f.data = pl; f.len = (size_t)len;
+        if (msg) { f.type = SW_AIR_MSG; f.flags = uni ? SW_AIR_F_UNICAST : 0; }
+        else { f.type = SW_AIR_STATE; f.age_ms = 1; }
+        int r = sw_air_encode(buf, sizeof buf, SW_CFG_SWARM_ID_DEF, &f);
+        if (r > 0) {
+            node_send(1 + (int)(p - PEER), uni ? DUT_MAC : NULL, buf, (size_t)r);
+            if (uni) p->m.useq++; else p->m.bseq++;              /* keep the peer's own counters in step */
+        }
+    } else fprintf(stderr, "[sim] bad ctl line: %s\n", l);
+}
+static int ctl_fd = -1;
+static bool release_slave;                  /* esp32ctl refuses a port another process holds open: hostsim must not hold the slave */
+static void ctl_poll(void)
+{
+    static char acc[1024]; static size_t an;
+    if (ctl_fd < 0) return;
+    char tmp[256];
+    ssize_t n = read(ctl_fd, tmp, sizeof tmp);
+    for (ssize_t i = 0; i < n; i++) {
+        if (tmp[i] == '\n') { acc[an] = 0; an = 0; ctl_line(acc); }
+        else if (an + 1 < sizeof acc) acc[an++] = tmp[i];
+    }
+}
+
+/* mesh lines go out at the UART's pace, only while no OTA runs (the adapter is paused then and offers nothing) */
+static void mesh_out(void)
+{
+    char line[SW_MSG_MAX];
+    for (int i = 0; i < 2 && !sw_session_ota_active(&S) && ns_now() >= tx_busy_until_ns; i++) {
+        int n = sw_mesh_uart_poll(&MU, line, sizeof line);
+        if (n <= 0) break;
+        h_tx(NULL, (const uint8_t *)line, (size_t)n);
+        tx_busy_until_ns = ns_now() + (uint64_t)n * 10ull * 1000000000ull / (G.baud ? G.baud : 115200u);
+    }
+}
+
 static const sw_hal_t HAL = {
     h_tx, h_drain, h_baud, h_flush, now_ms, h_ident, h_set_id, h_reboot,
     h_part, h_pending, h_begin, h_write, h_abort, h_commit, h_confirm, h_sstart, h_supd, h_sfin,
@@ -147,6 +381,17 @@ static void boot(void)
         h_tx(NULL, (const uint8_t *)b, sizeof b - 1);
     }
     sw_session_init(&S, &HAL, NULL);
+    sw_session_set_mesh(&S, &LINK, NULL);
+    {
+        sw_mesh_cfg_t cfg;
+        sw_mesh_cfg_default(&cfg);
+        chan_dut = 1;
+        power_dbm = quantised_dbm(cfg.tx_power_dbm);
+        nair = 0;
+        sw_mesh_uart_init(&MU, &DUT, &U_HAL);
+        sw_mesh_init(&DUT, &cfg, &DUT_HAL, NULL, &sw_mesh_uart_sink, &MU);
+        if (G.id[0]) sw_mesh_set_id(&DUT, G.id);
+    }
     sw_session_send_hello(&S);
     fprintf(stderr, "[sim] boot #%d slot ota_%d pending=%d reset=%s\n", G.boots, G.running, G.pending, G.reset);
 }
@@ -175,7 +420,16 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--deadline-ms") == 0 && i + 1 < argc) G.deadline_ms = (uint32_t)atoi(argv[i + 1]);
         if (strcmp(argv[i], "--rom-banner") == 0) G.rom_banner = true;
         if (strcmp(argv[i], "--stray") == 0 && i + 1 < argc) G.stray = argv[i + 1];
+        if (strcmp(argv[i], "--no-peers") == 0) peers_enabled = false;
+        if (strcmp(argv[i], "--release-slave") == 0) release_slave = true;
+        if (strcmp(argv[i], "--id") == 0 && i + 1 < argc) snprintf(G.id, sizeof G.id, "%s", argv[i + 1]);   /* an id stored in NVS */
+        if (strcmp(argv[i], "--ctl") == 0 && i + 1 < argc) {
+            ctl_fd = open(argv[i + 1], O_RDWR | O_NONBLOCK);
+            if (ctl_fd < 0) { perror("ctl"); return 1; }
+        }
     }
+    proc_ns0 = ns_now();
+    peers_init();
     for (int i = 0; i < 2; i++) G.slot_data[i] = calloc(1, SLOT_SIZE);
     G.next_slot = -1;
     G.reset = "poweron";
@@ -187,6 +441,10 @@ int main(int argc, char **argv)
     tcgetattr(slave, &t);
     cfmakeraw(&t);
     tcsetattr(slave, TCSANOW, &t);
+    if (release_slave) {
+        close(slave);
+        slave = -1;
+    }
     fcntl(G.master, F_SETFL, fcntl(G.master, F_GETFL) | O_NONBLOCK);
     printf("PTY %s\n", ptsname(G.master));
     fflush(stdout);
@@ -195,12 +453,17 @@ int main(int argc, char **argv)
     uint8_t buf[1024];
     for (;;) {
         struct pollfd p = { G.master, POLLIN, 0 };
-        poll(&p, 1, 20);
+        poll(&p, 1, 10);
+        if ((p.revents & POLLHUP) && !(p.revents & POLLIN)) usleep(5000);    /* no client has the port open (--release-slave) */
         if (p.revents & POLLIN) {
             ssize_t n = read(G.master, buf, sizeof buf);
             if (n > 0) sw_session_feed(&S, buf, (size_t)n);
         }
         sw_session_tick(&S);
+        ctl_poll();
+        air_step();
+        sw_mesh_uart_cycle(&MU);
+        mesh_out();
         if (G.stray && G.boots == 1 && now_ms(NULL) > G.stray_next_ms) {
             G.stray_next_ms = now_ms(NULL) + 250;
             h_tx(NULL, (const uint8_t *)G.stray, strlen(G.stray));

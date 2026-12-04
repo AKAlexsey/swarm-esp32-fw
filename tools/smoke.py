@@ -64,6 +64,7 @@ class Smoke:
         self.fails = 0
         self.checks = 0
         self.unsolicited = []  # JSON lines nobody waited for
+        self.mesh_events = 0   # contract 8.2 events (v2 firmware only), checked as lines but not as v1 replies
 
     # ---- reporting
     def check(self, ok, what, detail=""):
@@ -99,6 +100,9 @@ class Smoke:
                 if isinstance(obj, dict):
                     if len(raw) + 1 > 512:
                         self.stray.append("line > 512 bytes: %r" % text[:60])
+                    if is_mesh_event(obj):
+                        self.mesh_events += 1
+                        continue
                     msgs.append((t, obj))
                 elif is_rom_banner(text.strip(), None if self.reset_at is None else time.monotonic() - self.reset_at):
                     self.banner.append(text)
@@ -134,6 +138,14 @@ class Smoke:
         # keep collecting 0.4 s: a second hello would be a bug
         msgs += self.read_msgs(0.4)
         return msgs
+
+
+def is_mesh_event(o):
+    """The unsolicited lines of protocol v2 (contract 8.2). A v1 conformance run does not wait for them and does not mistake
+    them for a reply; they still have to be valid JSON lines of at most 512 bytes (checked where they are read)."""
+    evt = o.get("evt")
+    return (evt in ("rx", "peer_state", "peer") or (evt == "status" and "rid" not in o)
+            or (evt == "error" and o.get("reason") == "dup_id"))
 
 
 def first(msgs, evt):
@@ -279,6 +291,8 @@ def run(a):
         print("INFO ROM banner lines seen (allowed): %d" % len(s.banner))
         for line in s.banner:
             print("INFO   banner: %s" % line)
+    if s.mesh_events:
+        print("INFO %d unsolicited mesh line(s) (contract 8.2) were valid JSON lines and are not part of the v1 checks" % s.mesh_events)
     print("\n%d checks, %d failures" % (s.checks, s.fails))
     return 1 if s.fails else 0
 
