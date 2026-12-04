@@ -41,7 +41,7 @@ extern "C" {
 #if SW_MESHTEST
 #define MESH_ESP_TASK_STACK    6144   /* the test sink formats JSON in this task */
 #else
-#define MESH_ESP_TASK_STACK    4096
+#define MESH_ESP_TASK_STACK    5120   /* F2: the UART adapter runs in this task (second JSON validation, line formatting): +1 KB */
 #endif
 #endif
 #define MESH_ESP_SET_ID_WAIT_MS 50    /* set_id may wait this long for a free command slot: losing it would desynchronise the id */

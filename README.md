@@ -1,7 +1,8 @@
 # swarm-esp32-fw
 
 ESP32 gateway firmware for the swarm drones (Track C). A Raspberry Pi talks to it over UART0 with JSON lines and
-updates it over the same UART (binary OTA frames, rollback). Wire contract: `esp32_uart_protocol.md` v1
+updates it over the same UART (binary OTA frames, rollback). Since F2 it also speaks **protocol v2**: the ESP-NOW mesh
+commands and events (`proto` 2, `caps` `["ota","mesh"]`). Wire contract: `esp32_uart_protocol.md` v1 + v2
 (`Swarm_Intelligence/docs/contracts/`, architect-owned, never edited here).
 
 Board: DOIT ESP32 DevKit V1 (ESP32-WROOM-32, 4 MB flash). Framework: PlatformIO + ESP-IDF 5.5.3
@@ -13,14 +14,14 @@ which cannot be silenced on an ESP32). `env:esp32dev_meshtest` is a TEST-ONLY im
 
 | Path | What |
 |---|---|
-| `components/link/` | **Pure C**, no ESP-IDF: CRC-32, input splitter (`sw_lp`), strict JSON (`sw_mj`), command validation (`sw_cmd`), writers (`sw_fmt`), OTA decisions (`sw_otl`), protocol session (`sw_session`, hardware via a `sw_hal_t` vtable) |
+| `components/link/` | **Pure C**, no ESP-IDF: CRC-32, input splitter (`sw_lp`), strict JSON (`sw_mj`), command validation (`sw_cmd`), writers (`sw_fmt`), OTA decisions (`sw_otl`), protocol session (`sw_session`, hardware via a `sw_hal_t` vtable), and the v2 UART/mesh adapter (`sw_mesh_uart`: command ring, line queues, validation of radio data, OTA pause) |
 | `components/identity/` | fw / MAC / reset reason, drone id in NVS, per-slot image hash |
 | `components/mesh/` | **Pure C**, no ESP-IDF, no Wi-Fi: ESP-NOW mesh core behind `sw_mesh_hal_t` / `sw_mesh_sink_t` vtables: air frame codec (`sw_air`), peer table (`sw_peers`), engine (`sw_mesh`), config (`sw_mesh_cfg`), time base (`sw_timebase`), empty ranging module (`sw_ranging`) |
 | `components/mesh_esp/` | ESP-IDF glue that runs the engine on the ESP-NOW radio (bring-up, callbacks, the mesh task, the command API); `mesh_dbg.c` is the test-only UART0 reporter, compiled only with `SW_MESHTEST=1` |
 | `components/ota/` | `esp_ota_*` backend, mbedTLS SHA-256, 30 s rollback deadline |
-| `src/` | `app_main`, UART0 HAL |
+| `src/` | `app_main`, UART0 HAL, `mesh_link.c` (the adapter's lock and wiring to the mesh task and the link task) |
 | `test/` | host unit tests (gcc, ASan/UBSan) + a host simulator |
-| `tools/` | `smoke.py`, `ota_send.py`, `package.py`, `image_info.py`, `pio_version.py`, `devinfo.py`, `meshtest.py` (two-board radio test) |
+| `tools/` | `smoke.py` (v1), `smoke_v2.py` (v2), `ota_send.py`, `package.py`, `image_info.py`, `pio_version.py`, `devinfo.py`, `meshtest.py` (two-board radio test) |
 | `partitions.csv`, `sdkconfig.defaults` | 4 MB map, rollback, silent console |
 
 ## Toolchain (repo-local, nothing system-wide)
@@ -38,12 +39,13 @@ The first `pio run` downloads the toolchain and ESP-IDF into `~/.platformio` (ab
 
 ```bash
 .venv/bin/pio run            # or: make build   -> .pio/build/esp32dev/firmware.bin
-make test                    # host unit tests (link + mesh, incl. ota_backend.c against fake ESP-IDF headers), ~4 s
-make fuzz [FUZZ_ITER=n]      # only the mesh fuzzers (decoder, on_radio_rx), 1e6 iterations each by default
+make test                    # host unit tests (link + mesh + UART v2, incl. ota_backend.c against fake ESP-IDF headers), ~6 s
+make fuzz [FUZZ_ITER=n]      # only the fuzzers: mesh decoder / on_radio_rx (n each) and the UART v2 session+adapter (n/5), 1e6 by default
 make -C test coverage        # gcov line/branch coverage of components/mesh/ (test/build_cov/*.gcov)
-make sim-check               # tools/smoke.py + tools/ota_send.py (all fault modes) against the host simulator
+make -C test coverage-link   # the same for components/link/ (all host tests, test/build_cov_link/)
+make sim-check               # tools/smoke.py, smoke_v2.py, ota_send.py (all fault modes) and esp32ctl against the host simulator, ~4 min
 make build-meshtest          # the TEST-ONLY radio-test image, .pio/build/esp32dev_meshtest (never flash it to a drone)
-make tools-test              # tools/package.py refuses the meshtest image; tools/meshtest.py against fake boards (~1 min)
+make tools-test              # tools/package.py refuses the meshtest image; tools/meshtest.py against fake boards (~1 min); tools/smoke_v2.py against a fake UART
 make package                 # dist/{firmware.bin,firmware-merged.bin,VERSION,SHA256SUMS}
 ```
 `make package` reads the version out of the image, refuses a stale or `-dirty` build and never touches a serial
@@ -242,19 +244,134 @@ convergence and reference handover, with clocks that wrap. `test/test_mesh_fuzz.
 1 s. `make -C test coverage`: 99.7–100 % of the lines in `components/mesh/` (the one uncovered line is the "cannot
 encode our own frame" guard in `tx_frame`, unreachable by construction).
 
-### Open items for F2 and F3
+### Open items for F3
 
 F1b (engine contract alignment): complete in code and host tests, including air v2, approved defaults/ranges,
 empty-id silence, duplicate rejection/board swaps, persistent lost peers, state gate, send results and time offset.
 
-F2 (UART protocol v2): map commands and sink events to the approved JSON contract with opaque JSON data objects,
-≤512-byte lines, a single UART writer, priority queue, OTA mesh pause, and simulator/compatibility/fuzz checks.
+F2 (UART protocol v2): complete on the laptop, see "UART protocol v2" below. Hardware (F3b) is pending.
 
 F3a (ESP-IDF glue, code done; hardware measurements pending, see "ESP32 glue" below):
 * done: Wi-Fi/ESP-NOW bring-up with channel and TX power applied, the receive/send-status queue and the mesh task that
   owns the engine, ESP-NOW peer add/remove, the command API, the real clock and own MAC;
 * still to measure on two boards: channel 1 against 13, the lowest usable TX power, loss at distance, the real time base error;
 * still to check on hardware: that UART0 stays silent with the radio on, and that OTA still works with the mesh running.
+
+## UART protocol v2 (task F2)
+
+`hello` and `info` carry `proto` 2 and `caps` `["ota","mesh"]`. Every v1 command answers exactly as before (`make sim-check`
+and `tools/smoke.py` prove it; the only v1 test expectations that changed are those two fields of `hello`/`info`).
+The commands of contract 8.1 (`mesh_config`, `send`, `set_state`, `peers`, `status`) are validated with the contract's
+`bad_arg` field names and `rid` echo; the events of 8.2 (`rx`, `peer_state`, `peer`, `status`, `error` `dup_id`) come out of the
+engine's sink. `range` is not sent.
+
+### Who does what
+
+```
+ Pi --UART--> link task: sw_session parses ---------> sw_mesh_uart_submit() -> command ring (8) --+
+                  ^  (v1 commands are answered here,                                              v
+                  |   a mesh command during an OTA is answered `busy` here)        MESH TASK: sw_mesh_uart_cycle():
+ UART0 <- ONE writer: link task polls the adapter  <--- reply queue (12 lines, 514 B) <-----------+  commands, sw_mesh_tick,
+          (replies first, then events, <= 2 per loop)  <--- event queue (32 lines, 320 B) <--------+  5 s status; the engine's sink
+                                                                                                      and sw_mesh_uart_radio_rx
+```
+`components/link/sw_mesh_uart.c` has all the logic and no ESP-IDF call, so `make test` runs the whole chain on a real engine.
+`src/mesh_link.c` is the only platform part (a FreeRTOS mutex around queue operations, never taken in the Wi-Fi task or an ISR).
+The link task is the **only** writer of UART0 and never writes mesh lines during an OTA.
+
+### Queue sizes, drop policy and the budget (contract 9)
+
+| Item | Size |
+|---|---|
+| event queue (`rx`, `peer_state`, `peer`, `status`, `dup_id`) | 32 slots x 324 B = 10 368 B; the slot holds the longest event line (288 B) |
+| reply queue (`sent`, `mesh_config`, `peers`, `status` reply, mesh `error` replies) | 12 slots x 514 B = 6 168 B |
+| command ring (link task -> mesh task) | 8 x 224 B = 1 792 B |
+| the whole adapter (`s_mu`, incl. scratch and the second JSON parser) | 21 144 B of RAM (release image RAM 57 788 -> 79 548 B) |
+
+At 115200 baud the UART carries 11 520 B/s: 40 lines/s of the longest event (288 B), 44 lines/s of the contract's typical 260 B.
+The contract budget is 4 peers x 5 Hz of `peer_state` (about 45 % of the link) plus messages, `status` and replies below 70 %,
+that is at most 31 lines/s, so the queue sits near empty; it holds 0.8 s of the full line rate.
+* **`peer_state` is the only droppable line.** Above 75 % (24 of 32 slots) the **oldest** `peer_state` line is dropped for each new one
+  and counted in `uart_drops`; a new `peer_state` never takes a slot above that mark, so a flood of states cannot push out an `rx`.
+* **`rx`, `sent`, `peer`, `error` and the 5 s `status` are never dropped once accepted.** They may use every slot (a queued state is
+  evicted for them) and the reply queue reserves a slot for every send in flight (at most 6; a seventh answers `queue_full`).
+  The 5 s `status` waits for room instead of being dropped.
+* **Beyond the budget** the reliable lines are protected at the entrance: a radio frame is only handed to the engine when the event
+  queue has room for what that frame can produce (3 reliable lines at most: peer lost + peer joined on an id change, and the
+  `rx`); otherwise it is refused like an air loss and counted in `uart_drops` (the Pi cannot tell it from `peer_state`
+  drops; it only knows the UART is overloaded). The engine tick waits while its `peer lost` lines would not fit. Nothing already
+  accepted is lost. Commands wait in the ring (8 deep); a ninth is answered `busy`.
+* Direct replies keep their v1 timing: v1 replies are written by the session as soon as the command is parsed, mesh replies come
+  before events, and the link task writes at most two lines (25 ms each at the longest) between two reads of the UART.
+
+### Rules implemented
+
+* **`data` is opaque and forwarded as written.** Pi -> air: the raw bytes of the `data` object are taken from the line (at most 180
+  bytes serialized; more: `sent` `too_big` for `send`, `error` `too_big` for `set_state`; not an object: `bad_arg` `data`; a
+  lone `\r` inside would break the line on the other drone, so it is `bad_arg` `data` too). Air -> Pi: **every** received `data` is
+  validated again with the strict parser (one object, at most 180 bytes, no line break, valid UTF-8 and escapes) before it is
+  embedded in a line; otherwise the frame is dropped and counted (`invalid_air`). The formatters also refuse to embed a `\n`, `\r`
+  or NUL. A rogue frame cannot put a second line, or any text, into the Pi's stream (tests: hostile payloads in the unit tests, the
+  fuzz and `smoke_v2.py --sim-ctl`).
+* **`peers` over several lines** (architect decision A, a contract gap): a table that does not fit 512 bytes (16 peers of 107 bytes need
+  4 lines) is sent as several `{"evt":"peers","peers":[...]}` lines, every one with the `rid`, every one but the last with
+  `"more":true`; active peers first, then lost ones, each group most recently heard first. A table that fits is exactly the
+  contract's single line, without `more`. All of it is `sw_fmt_peers_begin/_line/_done` in `components/link/sw_fmt.c`.
+* **OTA pause** (contract 8.2a): from `ota_begin` (before `ota_ready` is written) until `ota_error` / `ota_aborted` / the 10 s timeout the
+  adapter is paused: no tick (no announce, no state, nothing sent), received frames are dropped and counted (`paused_rx`),
+  queued `peer_state` lines are dropped (counted), nothing is offered to the UART writer and every mesh command gets
+  `{"evt":"error","reason":"busy","cmd":..}`. The queued replies and `peer`/`rx` lines are kept and come out after the resume. The
+  OTA timing is the v1 timing: the mesh task never touches the UART and the link task does not write. Without a running mesh (radio
+  bring-up failed) a mesh command is also `busy`.
+* **Empty id = silence**: nothing is announced or sent; `send` and `set_state` give `bad_arg` `field:"id"`.
+* **`set_state`** has no reply; the engine broadcasts it at `state_hz` and stops when it is older than `state_max_age_ms`
+  (`status.state_stale` counts the skipped broadcasts).
+* **`mesh_config`** is applied live and not stored. The reply carries the effective values; `tx_power_dbm` is the **driver
+  read-back** in whole dBm (the driver quantises: 8 requested reads back as 7), the same in `status`. A radio that refuses leaves
+  everything unchanged (`bad_arg` `channel` / `tx_power_dbm`). `peer_timeout_ms < 2 x announce_ms` (also from one field alone against
+  the running other one): `bad_arg` `peer_timeout_ms`, nothing changed.
+* An **id change** of a known board produces `peer` `lost` for the old id and `peer` `joined` for the new one (an old id that is
+  gone must not stay active on the Pi). A board swap onto a lost peer's id is a plain `joined` with the new MAC.
+
+### Worst-case line sizes (proved by `make test`, which fails above the limit)
+
+| Line | Worst case | Bytes |
+|---|---|---|
+| `rx` | 16-char id, FF:... MAC, rssi -128, seq 65535, 180 bytes of data | 277 |
+| `peer_state` | the same with `age_ms` 65535 | 288 |
+| `peer` joined / lost | 16-char id | 84 / 82 |
+| `error` `dup_id` | 16-char id | 84 |
+| `status` (event / reply with rid) | every counter 4294967295, offset -2^31, 16 peers | 216 / 233 |
+| `sent` | seq 65535, `queue_full`, rid 2^31-1 | 77 |
+| `mesh_config` | channel 13, 20 dBm, 10000 / 5000 ms, rid 2^31-1 | 151 |
+| `peers` | 16 entries, ids of 16 characters, ages of 10 digits: 4 lines of at most | 447 |
+| `error` with a 64-byte `cmd` echo that needs `\u00xx` escapes | v1, unchanged | 475 |
+| `error` `busy`, `hello`, `info` (longest fields) | | 69 / 289 / 302 |
+
+A formatter that does not fit returns -1 and is counted (`fmt_failed`): the fuzz asserts it stays 0.
+
+### Tests
+
+`test/test_uart_v2.c` (in `make test`): command parsing and every `bad_arg` field name, every writer's exact output, the adapter on a
+real engine behind a fake radio (join/lost/rx/state, `sent` with ACK, lost ACK, 100 ms timeout, `no_peer`, `too_big`,
+`queue_full`; `mesh_config` incl. the radio hook, refusal and cross-check; `status` every 5 s; empty id; `dup_id`; id change;
+hostile air payloads), the queue policy (a stuck reader), the OTA pause through the session (begin, 15 s of traffic, abort,
+timeout), `peers` with 0, 1, 5, 16 peers and mixes, the worst-case sizes, and a fuzz (`make fuzz`: random v2 commands and v1
+lines, random and mutated air frames incl. hostile payloads, OTA pauses, a reader that stalls; every line the Pi could see is checked:
+one object, at most 512 bytes, no injected event; reliable-line loss and formatter failures must stay 0).
+`make sim-check` also runs `tools/smoke_v2.py` against `test/hostsim.c`: the real session and adapter on a real engine with two
+simulated peers (SIM1, SIM2: real engines on a simulated air) and controls on a FIFO (`silent`, `noack`, `id`, `msg`, `state`):
+mesh_config, send to a peer and to `*`, `sent` incl. `no_peer`/`tx_fail`/`too_big`, set_state staleness, a lost peer that stays in
+`peers` and comes back, `dup_id`, empty-id silence, hostile payloads, `status` every 5 s, the OTA pause and resume; then
+`ota_send.py` with the mesh busy, and the Pi's own `esp32ctl` (unmodified, read-only use of the Pi repo) for `info`, `ping`,
+`set-id`, `flash` with mesh traffic on. The simulator is plumbing evidence, never the two-board radio acceptance (F3b).
+
+### The F3a test commands (`dbg_*`)
+
+Kept, in the **test-only** `env:esp32dev_meshtest` image only (compiled out of the release; `package.py` refuses that image). It does
+not install the v2 adapter (its UART0 belongs to the `dbg_*` reporter), so v2 commands answer `busy` there. F3b runs the v2 checks on
+the release build with `tools/smoke_v2.py` and uses the meshtest image only for what UART v2 cannot show (heap and stack
+telemetry, `mesh_esp_stats`).
 
 ## ESP32 glue (`components/mesh_esp/`, task F3a)
 
@@ -287,7 +404,10 @@ Unicast peers: added when the engine reports a join, removed on leave, and added
 add failed. `peer_add_fail` / `peer_full` count a full list (ESP-NOW allows 20, the engine 16 + the broadcast peer = 17).
 RSSI is `esp_now_recv_info_t->rx_ctrl->rssi`. The engine stamps frames when the mesh task processes them (queue delay,
 normally under 10 ms), not at the interrupt: a hardware timestamp would need an engine API change.
-The release event sink counts events (`ev_*` in `mesh_esp_stats_t`) and drops them; F2 replaces it through `mesh_esp_hooks_t`.
+The glue's own event counters (`ev_*` in `mesh_esp_stats_t`) stay; the release build forwards every event to the UART v2 adapter
+through `mesh_esp_hooks_t` (`sink`, and since F2 `rx` and `tick`: the adapter filters radio frames and executes the UART
+commands in the mesh task, see "UART protocol v2"). `mesh_esp_radio_apply()` (mesh task only) applies channel and TX power all
+or nothing for `mesh_config`; `mesh_esp_tx_power_dbm()` is the driver read-back in whole dBm.
 
 **Sizing** (static storage, so the numbers below are exact; the heap is Wi-Fi's own):
 
@@ -296,7 +416,7 @@ The release event sink counts events (`ev_*` in `mesh_esp_stats_t`) and drops th
 | `sw_mesh_t` | 2004 B | the engine, 16 peers |
 | rx queue | 16 x 264 B + 84 = 4308 B | one slot = a 250-byte frame + header. Worst case about 60 frames/s (5 drones x (2 Hz announce + 10 Hz state)); the mesh task empties it every 10 ms, so 16 slots are about 250 ms of backlog, enough for a flash-write stall during OTA; a full queue drops and counts |
 | command queue | 8 x 256 B + 84 = 2132 B | commands are rare (set_id, a state at <= 20 Hz) and only the link task posts |
-| mesh task stack | 4096 B + TCB 340 B | the chain `mesh_task` 96 + `sw_mesh_on_radio_rx` 144 + sink ~50 + `esp_now_send`/`add_peer` inside the driver (`-fstack-usage` of our code: under 400 B; the driver's depth is the unknown) leaves a wide margin; the hardware high-water mark (`task_stack_hwm`) confirms it |
+| mesh task stack | 5120 B (4096 until F2) + TCB 340 B | the chain `mesh_task` 96 + `sw_mesh_on_radio_rx` 144 + sink ~50 + `esp_now_send`/`add_peer` inside the driver (`-fstack-usage` of our code: under 400 B; the driver's depth is the unknown) leaves a wide margin; since F2 the UART adapter also runs here: `-fstack-usage` of the deepest chain in our code (`on_radio_rx` 144 -> `packet` 96 -> `sw_mj_parse` 96 + at most 8 levels of the nested-value skipper, about 0.4 KB; or `sw_fmt_peers_line` 256) is about 0.95 KB, hence +1 KB. The release image has no stack telemetry; the meshtest image does not run the adapter, so this is a computed margin, not a measurement |
 | items on the callbacks' side | 2 x 264 B static + 264 + 256 in the task | kept off the task stacks |
 | counters, snapshot, radio read-back | ~220 B | |
 | **mesh_esp total** | **about 14.2 KB** | the Wi-Fi/PHY/netif statics add about 21.6 KB: release image RAM 17144 B (F1) -> 52932 B |
@@ -452,7 +572,9 @@ and the full OTA afterwards ends with `RESULT PASS`. Expected mechanism: `otadat
 
 `make sim-check` builds `test/hostsim.c` - the *real* `components/link` code behind a pseudo-terminal with two simulated
 slots, NVS id, pending-verify and the rollback deadline - and runs the tools against it, so the tools are tested
-against the actual parser/OTA logic. It cannot say anything about flash timing, UART overruns or the bootloader.
+against the actual parser/OTA logic. It cannot say anything about flash timing, UART overruns or the bootloader. Since F2 it
+also runs the v2 adapter and engine with two simulated peers (`--no-peers`, `--id`, `--ctl FIFO` and `--release-slave` are its
+options; see the header of `test/hostsim.c`) and writes the mesh lines at the pace of the UART.
 
 ## Measured on hardware (ESP32-D0WD-V3 rev 3.1, MAC 8C:94:DF:60:CD:A4, 40 MHz crystal, 4 MB flash 5e/4016, 3.3 V)
 

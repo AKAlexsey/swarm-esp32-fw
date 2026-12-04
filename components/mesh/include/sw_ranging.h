@@ -2,7 +2,7 @@
  *
  * What a UWB implementation will plug in here (nothing of it exists in F1, no hardware code):
  *   - the module's pins, kept free on both boards (README "Pin plan (UWB-ready)"): VSPI SCK 18 / MISO 19 / MOSI 23,
- *     CS 4, IRQ 35, RST 27, optional UART2 17/16;
+ *     CS 4, IRQ 34, RST 27, optional UART2 17/16;
  *   - the slot schedule: ranging slots are placed on the mesh time base (sw_timebase), so every node agrees when
  *     a POLL / RESP / FINAL exchange happens; the schedule itself travels in SW_AIR_RANGE_SCHED frames;
  *   - the air frame types SW_AIR_RANGE_POLL / RESP / FINAL / REPORT / SCHED (0x10..0x14), which sw_mesh decodes and
