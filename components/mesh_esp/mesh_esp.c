@@ -59,12 +59,12 @@ static mesh_esp_stats_t    s_st;
 static mesh_esp_radio_t    s_radio;
 static mesh_esp_snapshot_t s_snap;
 
-/* The single place where the engine's unit meets the driver's. Today sw_mesh_cfg_t.tx_power_qdbm IS the unit of
- * esp_wifi_set_max_tx_power (0.25 dBm), so this is the identity; when the config moves to dBm (F1b) only this changes.
+/* The single place where the engine's unit meets the driver's. sw_mesh_cfg_t.tx_power_dbm is in dBm (contract 8.1);
+ * esp_wifi_set_max_tx_power takes 0.25 dBm units, so x4 (2..20 dBm -> 8..80, inside the driver's 8..84).
  * The driver quantises the value (8..19 -> 8, 20..27 -> 20, 28..33 -> 28, ...): read it back, do not assume. */
 static int8_t tx_power_units(const sw_mesh_cfg_t *c)
 {
-    return (int8_t)c->tx_power_qdbm;
+    return (int8_t)(c->tx_power_dbm * 4);
 }
 
 static uint32_t now_ms(void)
@@ -354,7 +354,7 @@ static void do_cmd(const cmd_item_t *c)
             n.channel = c->chan;
         }
         if (c->power != 0) {
-            n.tx_power_qdbm = c->power;
+            n.tx_power_dbm = c->power;
         }
         ok = sw_mesh_cfg_validate(&n) == SW_CFG_OK && radio_apply(&n) == ESP_OK && sw_mesh_set_config(&s_mesh, &n);
         if (ok) {
@@ -542,17 +542,17 @@ bool mesh_esp_broadcast(const uint8_t *payload, size_t len)
     return post(&c, 0);
 }
 
-bool mesh_esp_set_radio(uint8_t channel, uint8_t tx_power)
+bool mesh_esp_set_radio(uint8_t channel, uint8_t tx_power_dbm)
 {
     cmd_item_t c;
     if ((channel != 0 && (channel < SW_CFG_CHANNEL_MIN || channel > SW_CFG_CHANNEL_MAX)) ||
-        (tx_power != 0 && (tx_power < SW_CFG_TXPOWER_MIN || tx_power > SW_CFG_TXPOWER_MAX))) {
+        (tx_power_dbm != 0 && (tx_power_dbm < SW_CFG_TXPOWER_MIN || tx_power_dbm > SW_CFG_TXPOWER_MAX))) {
         return false;
     }
     memset(&c, 0, sizeof c);
     c.kind = CMD_SET_RADIO;
     c.chan = channel;
-    c.power = tx_power;
+    c.power = tx_power_dbm;
     return post(&c, 0);
 }
 

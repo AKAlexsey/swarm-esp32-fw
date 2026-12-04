@@ -56,7 +56,7 @@ typedef struct {
 } mesh_esp_hooks_t;
 
 typedef struct {
-    sw_mesh_cfg_t    mesh;                      /* channel and tx_power_qdbm are applied to the radio here */
+    sw_mesh_cfg_t    mesh;                      /* channel and tx_power_dbm are applied to the radio here */
     char             country[3];                /* Wi-Fi country code; must allow mesh.channel */
     mesh_esp_hooks_t hooks;
 } mesh_esp_config_t;
@@ -103,8 +103,8 @@ bool mesh_esp_set_id(const char *id);                                     /* "" 
 bool mesh_esp_set_state(const uint8_t *blob, size_t len);                 /* 0..SW_AIR_STATE_MAX, 0 clears */
 bool mesh_esp_send(const uint8_t dst[SW_MAC_LEN], const uint8_t *payload, size_t len);   /* unicast, 0..243 */
 bool mesh_esp_broadcast(const uint8_t *payload, size_t len);
-/* channel 0 / tx_power 0 = leave unchanged. Validated like sw_mesh_cfg_t (1..13, 8..84). */
-bool mesh_esp_set_radio(uint8_t channel, uint8_t tx_power);
+/* channel 0 / tx_power_dbm 0 = leave unchanged. Validated like sw_mesh_cfg_t (channel 1..13, tx power 2..20 dBm). */
+bool mesh_esp_set_radio(uint8_t channel, uint8_t tx_power_dbm);
 
 /* Read-only views. */
 void mesh_esp_stats(mesh_esp_stats_t *out);

@@ -16,7 +16,7 @@ static uint32_t now(const sw_mesh_t *m)
 
 static uint32_t state_period_ms(const sw_mesh_cfg_t *c)
 {
-    return (1000u + c->state_rate_hz / 2u) / c->state_rate_hz;   /* only called with state_rate_hz > 0 */
+    return (1000u + c->state_hz / 2u) / c->state_hz;   /* state_hz is validated to 1..10 */
 }
 
 /* a schedule slot at *next is due at `t`: advance it by one period, re-anchor if we are more than a period late */
@@ -166,7 +166,7 @@ void sw_mesh_tick(sw_mesh_t *m)
     if (slot_due(&m->next_announce_ms, t, m->cfg.announce_ms)) {
         tx_announce(m, t);
     }
-    if (m->cfg.state_rate_hz > 0 && slot_due(&m->next_state_ms, t, state_period_ms(&m->cfg))) {
+    if (slot_due(&m->next_state_ms, t, state_period_ms(&m->cfg))) {
         tx_state(m, t);
     }
 }

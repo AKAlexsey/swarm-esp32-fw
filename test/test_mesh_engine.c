@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "sw_mesh.h"
+#include "mesh_cfg_f1.h"
 #include "t.h"
 
 #define SW 0x5357
@@ -116,24 +117,28 @@ static void test_cfg(void)
     sw_mesh_cfg_default(&c);
     /* the documented defaults */
     CHECK_INT(c.channel, 1);
-    CHECK_INT(c.tx_power_qdbm, 32);
+    CHECK_INT(c.tx_power_dbm, 8);
     CHECK_INT(c.swarm_id, 0x5357);
-    CHECK_INT(c.announce_ms, 500);
-    CHECK_INT(c.peer_timeout_ms, 2000);
-    CHECK_INT(c.state_rate_hz, 10);
+    CHECK_INT(c.announce_ms, 1000);
+    CHECK_INT(c.peer_timeout_ms, 3000);
+    CHECK_INT(c.state_hz, 5);
     CHECK_INT(c.state_max_age_ms, 500);
     CHECK_INT(sw_mesh_cfg_validate(&c), SW_CFG_OK);
 
 #define BAD(field, val, err) do { sw_mesh_cfg_t x = c; x.field = (val); CHECK_INT(sw_mesh_cfg_validate(&x), err); } while (0)
 #define GOOD(field, val)     do { sw_mesh_cfg_t x = c; x.field = (val); CHECK_INT(sw_mesh_cfg_validate(&x), SW_CFG_OK); } while (0)
     BAD(channel, 0, SW_CFG_E_CHANNEL);   BAD(channel, 14, SW_CFG_E_CHANNEL);   GOOD(channel, 1);   GOOD(channel, 13);
-    BAD(tx_power_qdbm, 7, SW_CFG_E_TX_POWER); BAD(tx_power_qdbm, 85, SW_CFG_E_TX_POWER); GOOD(tx_power_qdbm, 8); GOOD(tx_power_qdbm, 84);
-    BAD(announce_ms, 49, SW_CFG_E_ANNOUNCE); BAD(announce_ms, 60001, SW_CFG_E_ANNOUNCE); GOOD(announce_ms, 50);
-    BAD(peer_timeout_ms, 999, SW_CFG_E_TIMEOUT);          /* < 2 * announce_ms */
-    GOOD(peer_timeout_ms, 1000);
-    BAD(peer_timeout_ms, 600001, SW_CFG_E_TIMEOUT);
-    BAD(state_rate_hz, 51, SW_CFG_E_STATE_RATE); GOOD(state_rate_hz, 0); GOOD(state_rate_hz, 50);
-    BAD(state_max_age_ms, 0, SW_CFG_E_STATE_AGE); BAD(state_max_age_ms, 60001, SW_CFG_E_STATE_AGE); GOOD(state_max_age_ms, 1);
+    /* the ranges of contract 8.1: each edge, and the value just outside it */
+    BAD(tx_power_dbm, 1, SW_CFG_E_TX_POWER); BAD(tx_power_dbm, 21, SW_CFG_E_TX_POWER); GOOD(tx_power_dbm, 2); GOOD(tx_power_dbm, 20);
+    BAD(announce_ms, 199, SW_CFG_E_ANNOUNCE); BAD(announce_ms, 5001, SW_CFG_E_ANNOUNCE); GOOD(announce_ms, 200);
+    GOOD(announce_ms, 1500);                              /* 2 x 1500 = the default timeout: still allowed */
+    c.announce_ms = 200;                                  /* so the 2 x announce cross-check does not interfere */
+    BAD(peer_timeout_ms, 999, SW_CFG_E_TIMEOUT); BAD(peer_timeout_ms, 10001, SW_CFG_E_TIMEOUT);
+    GOOD(peer_timeout_ms, 1000); GOOD(peer_timeout_ms, 10000);
+    c.announce_ms = SW_CFG_ANNOUNCE_MS_DEF;
+    BAD(state_hz, 0, SW_CFG_E_STATE_HZ); BAD(state_hz, 11, SW_CFG_E_STATE_HZ); GOOD(state_hz, 1); GOOD(state_hz, 10);
+    BAD(state_max_age_ms, 99, SW_CFG_E_STATE_AGE); BAD(state_max_age_ms, 5001, SW_CFG_E_STATE_AGE);
+    GOOD(state_max_age_ms, 100); GOOD(state_max_age_ms, 5000);
     BAD(rssi_smooth_shift, 7, SW_CFG_E_RSSI_SHIFT); GOOD(rssi_smooth_shift, 0); GOOD(rssi_smooth_shift, 6);
     BAD(seq_gap_max, 0, SW_CFG_E_SEQ_GAP); BAD(seq_gap_max, 0x8000, SW_CFG_E_SEQ_GAP); GOOD(seq_gap_max, 0x7FFF);
     BAD(seq_reorder_win, 32, SW_CFG_E_SEQ_WIN); GOOD(seq_reorder_win, 0); GOOD(seq_reorder_win, 31);
@@ -142,6 +147,20 @@ static void test_cfg(void)
     BAD(timebase_smooth_shift, 7, SW_CFG_E_TB_SHIFT); GOOD(timebase_smooth_shift, 0);
     GOOD(swarm_id, 0);
     GOOD(swarm_id, 0xFFFF);
+    /* each value is in range, but a timeout under 2 announce periods makes peers flap: its own error (open point Q2) */
+    {
+        sw_mesh_cfg_t x = c;
+        x.announce_ms = 1000;
+        x.peer_timeout_ms = 1999;
+        CHECK_INT(sw_mesh_cfg_validate(&x), SW_CFG_E_TIMEOUT_VS_ANNOUNCE);
+        x.peer_timeout_ms = 2000;
+        CHECK_INT(sw_mesh_cfg_validate(&x), SW_CFG_OK);
+        x.announce_ms = 5000;
+        x.peer_timeout_ms = 3000;
+        CHECK_INT(sw_mesh_cfg_validate(&x), SW_CFG_E_TIMEOUT_VS_ANNOUNCE);
+        x.peer_timeout_ms = 999;                          /* out of range wins over the cross-check */
+        CHECK_INT(sw_mesh_cfg_validate(&x), SW_CFG_E_TIMEOUT);
+    }
 
     /* init refuses an invalid config or a broken HAL */
     sw_mesh_t m;
@@ -165,7 +184,7 @@ static void test_cfg(void)
 static void test_tx(void)
 {
     sw_mesh_cfg_t c;
-    sw_mesh_cfg_default(&c);
+    cfg_f1(&c);
     sw_mesh_t m;
     fk_t f;
     sw_air_frame_t d;
@@ -208,7 +227,7 @@ static void test_tx(void)
     /* announce cadence: the first tick announces, then every announce_ms; seq counts up by one per frame */
     fk_start(&f, &m, &c);
     sw_mesh_set_id(&m, "DRONE_1");
-    c.state_rate_hz = 0;
+    c.state_hz = 1;
     sw_mesh_set_config(&m, &c);
     uint16_t want_seq = 0;
     int announces = 0;
@@ -275,9 +294,9 @@ static void test_tx(void)
 static void test_state(void)
 {
     sw_mesh_cfg_t c;
-    sw_mesh_cfg_default(&c);
-    c.announce_ms = 60000;       /* keep announces out of the way (the first tick sends one) */
-    c.peer_timeout_ms = 120000;
+    cfg_f1(&c);
+    c.announce_ms = 5000;        /* keep announces out of the way (the first tick sends one) */
+    c.peer_timeout_ms = 10000;
     sw_mesh_t m;
     fk_t f;
     sw_air_frame_t d;
@@ -321,56 +340,49 @@ static void test_state(void)
         int b = f.nsent;
         sw_mesh_tick(&m);
         if (f.nsent > b) {
-            n++;
+            n += f.nsent - b;
             sw_air_decode(f.last, f.last_len, SW, &d);
-            if (d.seq != (uint16_t)(prev + 1)) {
+            if (d.seq != (uint16_t)(prev + (f.nsent - b))) {      /* an announce may share the tick: the last frame is the state */
                 gaps++;
             }
             prev = d.seq;
         }
     }
-    CHECK(n >= 99 && n <= 101);
+    CHECK(n >= 99 && n <= 103);                         /* 100 states + the announces at 0, 5 s and 10 s */
     CHECK_INT(gaps, 0);
     CHECK_INT(sw_mesh_counters(&m)->state_stale_skips, 0);
 
     /* the Pi stops: after state_max_age_ms nothing more goes out, and a counter counts the skipped slots */
     run_ticks(&f, &m, 600, 10);                         /* age passes 500 */
-    int sent_then = f.nsent;
+    uint32_t sent_then = sw_mesh_counters(&m)->tx_state;
     uint32_t skips = sw_mesh_counters(&m)->state_stale_skips;
     CHECK(!sw_mesh_state_fresh(&m));
     run_ticks(&f, &m, 3000, 10);
-    CHECK_INT(f.nsent, sent_then);
+    CHECK_INT(sw_mesh_counters(&m)->tx_state, sent_then);   /* (announces still go out) */
     CHECK(sw_mesh_counters(&m)->state_stale_skips >= skips + 25);
     sw_mesh_set_state(&m, blob, 4);                     /* a fresh state resumes it */
     run_ticks(&f, &m, 100, 10);
-    CHECK(f.nsent > sent_then);
+    CHECK(sw_mesh_counters(&m)->tx_state > sent_then);
 
     /* clearing the state stops it without counting skips */
     sw_mesh_set_state(&m, NULL, 0);
-    sent_then = f.nsent;
+    sent_then = sw_mesh_counters(&m)->tx_state;
     skips = sw_mesh_counters(&m)->state_stale_skips;
     run_ticks(&f, &m, 1000, 10);
-    CHECK_INT(f.nsent, sent_then);
+    CHECK_INT(sw_mesh_counters(&m)->tx_state, sent_then);
     CHECK_INT(sw_mesh_counters(&m)->state_stale_skips, skips);
 
     /* the longest allowed max age (60 s): the age field still fits u16 */
-    c.state_max_age_ms = 60000;
+    c.state_max_age_ms = 5000;
     sw_mesh_set_config(&m, &c);
     sw_mesh_set_state(&m, blob, 2);
-    run_ticks(&f, &m, 59000, 100);
+    run_ticks(&f, &m, 4900, 100);
     sw_air_decode(f.last, f.last_len, SW, &d);
-    CHECK(d.type == SW_AIR_STATE && d.age_ms >= 58000 && d.age_ms <= 60000);
+    CHECK(d.type == SW_AIR_STATE && d.age_ms >= 4000 && d.age_ms <= 5000);
 
-    /* state_rate_hz 0 = off; 3 Hz = a 333 ms period; the id gate */
-    c.state_rate_hz = 0;
+    /* 3 Hz = a 333 ms period; the id gate */
     c.state_max_age_ms = 500;
-    fk_start(&f, &m, &c);
-    sw_mesh_set_id(&m, "DRONE_1");
-    sw_mesh_tick(&m);
-    sw_mesh_set_state(&m, blob, 3);
-    run_ticks(&f, &m, 3000, 10);
-    CHECK_INT(f.nsent, 1);
-    c.state_rate_hz = 3;
+    c.state_hz = 3;
     fk_start(&f, &m, &c);
     sw_mesh_set_id(&m, "DRONE_1");
     sw_mesh_tick(&m);
@@ -389,7 +401,7 @@ static void test_state(void)
 static void test_send_api(void)
 {
     sw_mesh_cfg_t c;
-    sw_mesh_cfg_default(&c);
+    cfg_f1(&c);
     sw_mesh_t m;
     fk_t f;
     sw_air_frame_t d;
@@ -480,7 +492,7 @@ static void test_send_api(void)
 static void test_rx(void)
 {
     sw_mesh_cfg_t c;
-    sw_mesh_cfg_default(&c);
+    cfg_f1(&c);
     sw_mesh_t m;
     fk_t f;
     uint8_t buf[SW_AIR_FRAME_MAX + 10], pl[40];
@@ -697,7 +709,7 @@ static void test_rx(void)
 static void test_time(void)
 {
     sw_mesh_cfg_t c;
-    sw_mesh_cfg_default(&c);
+    cfg_f1(&c);
     sw_mesh_t m;
     fk_t f;
     uint8_t buf[SW_AIR_FRAME_MAX];
@@ -743,7 +755,7 @@ static void test_time(void)
 static void test_dup_id_once(void)
 {
     sw_mesh_cfg_t c;
-    sw_mesh_cfg_default(&c);
+    cfg_f1(&c);
     sw_mesh_t m;
     fk_t f;
     uint8_t buf[SW_AIR_FRAME_MAX];
@@ -819,7 +831,7 @@ void test_mesh_engine(void)
 
     /* set_config on a running engine: validated, applied; the peers stay */
     sw_mesh_cfg_t c;
-    sw_mesh_cfg_default(&c);
+    cfg_f1(&c);
     sw_mesh_t m;
     fk_t f;
     fk_start(&f, &m, &c);

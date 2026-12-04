@@ -7,6 +7,7 @@
 #include <time.h>
 
 #include "sw_mesh.h"
+#include "mesh_cfg_f1.h"
 #include "t.h"
 
 #define SWARM 0x5357u
@@ -229,7 +230,7 @@ static void fuzz_engine(void)
     uint8_t own[SW_MAC_LEN] = {0x02, 0, 0, 0, 0, 0x50};
     memcpy(z.mac, own, SW_MAC_LEN);
     sw_mesh_cfg_t cfg;
-    sw_mesh_cfg_default(&cfg);
+    cfg_f1(&cfg);
     sw_mesh_t m;
     CHECK(sw_mesh_init(&m, &cfg, &ZHAL, &z, &ZSINK, &z));
     sw_mesh_set_id(&m, "DRONE_9");
@@ -286,10 +287,16 @@ static void fuzz_engine(void)
         case 7: z.send_fail_pct = rnd_n(2) ? 0u : rnd_n(100); break;
         case 8: {
             sw_mesh_cfg_t c2 = cfg;
-            c2.announce_ms = 50 + rnd_n(2000);
+            c2.announce_ms = 200 + rnd_n(2000);
             c2.peer_timeout_ms = 2 * c2.announce_ms + rnd_n(3000);
-            c2.state_rate_hz = (uint8_t)rnd_n(51);
-            c2.state_max_age_ms = 1 + rnd_n(2000);
+            if (c2.peer_timeout_ms < SW_CFG_TIMEOUT_MS_MIN) {
+                c2.peer_timeout_ms = SW_CFG_TIMEOUT_MS_MIN;
+            }
+            if (c2.peer_timeout_ms > SW_CFG_TIMEOUT_MS_MAX) {
+                c2.peer_timeout_ms = SW_CFG_TIMEOUT_MS_MAX;
+            }
+            c2.state_hz = (uint8_t)(1 + rnd_n(10));
+            c2.state_max_age_ms = 100 + rnd_n(2000);
             c2.tx_requires_id = rnd_n(2) != 0;
             c2.seq_reorder_win = (uint8_t)rnd_n(32);
             c2.timebase_smooth_shift = (uint8_t)rnd_n(7);
@@ -331,7 +338,7 @@ static void fuzz_accounting(void)
     uint8_t own[SW_MAC_LEN] = {0x02, 0, 0, 0, 0, 0x50};
     memcpy(z.mac, own, SW_MAC_LEN);
     sw_mesh_cfg_t cfg;
-    sw_mesh_cfg_default(&cfg);
+    cfg_f1(&cfg);
     sw_mesh_t m;
     CHECK(sw_mesh_init(&m, &cfg, &ZHAL, &z, &ZSINK, &z));
     long calls = 100000;

@@ -1,5 +1,7 @@
 #include "mesh_sim.h"
 
+#include "mesh_cfg_f1.h"
+
 #include <string.h>
 
 static const uint8_t BCAST[SW_MAC_LEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
@@ -172,7 +174,7 @@ void sim_init(sim_air_t *a, int n, uint32_t seed)
     a->t = 1000;
     a->delay_ms = 2;
     a->jitter_ms = 2;
-    sw_mesh_cfg_default(&a->cfg);
+    cfg_f1(&a->cfg);
     for (int i = 0; i < n; i++) {
         a->node[i].air = a;
         a->node[i].idx = i;

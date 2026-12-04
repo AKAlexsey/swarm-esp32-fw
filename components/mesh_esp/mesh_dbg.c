@@ -250,7 +250,7 @@ static void status_line(sw_mesh_t *m)
     const sw_mesh_cfg_t *cf = sw_mesh_config(m);
     jf(&j, ",\"t0\":%lu,\"cfg\":{\"announce\":%lu,\"timeout\":%lu,\"state_hz\":%u,\"state_age\":%lu,\"swarm\":%u}",
        (unsigned long)st.start_ms, (unsigned long)cf->announce_ms, (unsigned long)cf->peer_timeout_ms,
-       cf->state_rate_hz, (unsigned long)cf->state_max_age_ms, cf->swarm_id);
+       cf->state_hz, (unsigned long)cf->state_max_age_ms, cf->swarm_id);
     jf(&j, ",\"heap\":%lu,\"heap_min\":%lu,\"stk_mesh\":%lu,\"stk_wr\":%lu,\"time\":%lu,\"synced\":%s",
        (unsigned long)st.heap_free, (unsigned long)st.heap_min, (unsigned long)st.task_stack_hwm,
        (unsigned long)(s_wtask != NULL ? uxTaskGetStackHighWaterMark(s_wtask) : 0),
@@ -432,11 +432,14 @@ static void cmd_state(const sw_mj_doc_t *d)
 static void cmd_radio(const sw_mj_doc_t *d)
 {
     int64_t ch, txp;
-    if (!get_int(d, "ch", 0, SW_CFG_CHANNEL_MAX, 0, &ch) || !get_int(d, "txp", 0, SW_CFG_TXPOWER_MAX, 0, &txp)) {
+    /* "txp" stays in the driver's 0.25 dBm units here (the tools/meshtest.py power sweep and the read-back use them);
+     * the mesh config is in dBm, so it is divided by 4 (a value under 4 would round to "unchanged": refused). */
+    if (!get_int(d, "ch", 0, SW_CFG_CHANNEL_MAX, 0, &ch) || !get_int(d, "txp", 0, SW_CFG_TXPOWER_MAX * 4, 0, &txp) ||
+        (txp != 0 && txp < 4)) {
         ack("dbg_radio", false, "arg");
         return;
     }
-    bool ok = mesh_esp_set_radio((uint8_t)ch, (uint8_t)txp);
+    bool ok = mesh_esp_set_radio((uint8_t)ch, (uint8_t)(txp / 4));
     ack("dbg_radio", ok, ok ? NULL : "arg");
 }
 

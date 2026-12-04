@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "sw_peers.h"
+#include "mesh_cfg_f1.h"
 #include "t.h"
 
 static void mac_of(uint8_t m[SW_MAC_LEN], int i)
@@ -34,7 +35,7 @@ static void on_leave(void *ctx, const sw_peer_t *p)
 void test_mesh_peers(void)
 {
     sw_mesh_cfg_t c;
-    sw_mesh_cfg_default(&c);
+    cfg_f1(&c);
     sw_peers_t t;
     bool ok;
 
@@ -250,7 +251,7 @@ void test_mesh_peers(void)
     r = rx(&t, &c, 1, -50, 0, true, 49, NULL);
     CHECK_INT(r.seq, SW_SEQ_ACCEPT);
     CHECK_INT(r.peer->seq_resyncs, 1);
-    sw_mesh_cfg_default(&c);
+    cfg_f1(&c);
 
     /* ---- RSSI smoothing (alpha 1/4) ---- */
     sw_peers_init(&t);
@@ -270,7 +271,7 @@ void test_mesh_peers(void)
     c.rssi_smooth_shift = 0;                                 /* shift 0: average follows the last sample */
     r = rx(&t, &c, 1, -77, 0, false, 0, NULL);
     CHECK_INT(r.peer->rssi_avg, -77);
-    sw_mesh_cfg_default(&c);
+    cfg_f1(&c);
     sw_peers_init(&t);                                       /* extremes do not overflow */
     r = rx(&t, &c, 1, -128, 0, false, 0, NULL);
     CHECK_INT(r.peer->rssi_avg, -128);
@@ -283,7 +284,7 @@ void test_mesh_peers(void)
     c.rssi_smooth_shift = 6;
     r = rx(&t, &c, 1, -128, 0, false, 0, NULL);
     CHECK(r.peer->rssi_avg > 100);
-    sw_mesh_cfg_default(&c);
+    cfg_f1(&c);
     sw_peers_init(&t);                                       /* positive average rounds like the negative one */
     rx(&t, &c, 1, 10, 0, false, 0, NULL);
     r = rx(&t, &c, 1, 11, 0, false, 0, NULL);
