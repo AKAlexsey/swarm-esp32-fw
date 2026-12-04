@@ -1,0 +1,140 @@
+/* Mesh engine: discovery, peer table, state/message exchange, time base. Pure C11, no ESP-IDF, no allocation.
+ * Hardware access goes through sw_mesh_hal_t, results come out through sw_mesh_sink_t, so the same code runs
+ * on the ESP32 (ESP-NOW glue, a later task) and in the host tests and multi-node simulator.
+ *
+ * Threading: not thread-safe. One task owns the engine and calls on_radio_rx / on_send_status / tick / the API.
+ * The sink callbacks run inside on_radio_rx / tick and must NOT call back into the engine.
+ * Time: all values are the HAL's local ms clock (wraps at 2^32; handled).
+ * tick() is safe at any cadence (the engine only acts when something is due; same-ms repeats are harmless). A
+ * cadence of 100 ms or faster keeps announce and state rates exact; a slower or late tick sends at most ONE frame
+ * per due item and re-anchors the schedule (no catch-up burst). */
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "sw_air.h"
+#include "sw_mesh_cfg.h"
+#include "sw_peers.h"
+#include "sw_ranging.h"
+#include "sw_timebase.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    /* Send one frame. dst == NULL means broadcast. true = handed to the radio. For unicast, the final MAC-level
+     * result arrives later through sw_mesh_on_send_status(). */
+    bool     (*radio_send)(void *ctx, const uint8_t *dst, const uint8_t *buf, size_t len);
+    uint32_t (*now_ms)(void *ctx);                         /* monotonic ms, wraps at 2^32 */
+    void     (*own_mac)(void *ctx, uint8_t out[SW_MAC_LEN]);   /* read once, at init */
+} sw_mesh_hal_t;
+
+/* Every callback is optional (NULL = ignore). Pointers are valid only during the call. */
+typedef struct {
+    void (*on_peer_join)(void *ctx, const sw_peer_t *p);        /* first frame from a new MAC (id may still be "") */
+    void (*on_peer_leave)(void *ctx, const sw_peer_t *p);       /* silent for more than peer_timeout_ms; final stats */
+    void (*on_peer_id)(void *ctx, const sw_peer_t *p, const char *old_id);   /* id changed (also "" -> first id) */
+    void (*on_msg)(void *ctx, const uint8_t src[SW_MAC_LEN], bool unicast, uint16_t seq,
+                   const uint8_t *payload, size_t len, int8_t rssi);
+    void (*on_state)(void *ctx, const uint8_t src[SW_MAC_LEN], uint16_t age_ms,
+                     const uint8_t *blob, size_t len, int8_t rssi);   /* age_ms: age of the blob when it was sent */
+    void (*on_dup_id)(void *ctx, const uint8_t src[SW_MAC_LEN], const char *id);   /* same id, another MAC (or ours) */
+} sw_mesh_sink_t;
+
+typedef struct {
+    /* tx */
+    uint32_t tx_announce, tx_state, tx_msg_uni, tx_msg_bcast;
+    uint32_t tx_radio_fail;          /* radio_send returned false */
+    uint32_t tx_blocked_no_id;       /* a frame was due or requested but our id is empty (tx_requires_id) */
+    uint32_t state_stale_skips;      /* state slots skipped because the last set_state was older than state_max_age_ms */
+    uint32_t tx_status_uni_ok, tx_status_uni_fail, tx_status_bcast_ok, tx_status_bcast_fail, tx_status_unknown;
+    /* rx */
+    uint32_t rx_ok;                  /* valid frames processed (not counting full-table drops) */
+    uint32_t rx_own;                 /* frames from our own MAC, ignored */
+    uint32_t rx_bad_len;             /* shorter than the header or longer than 250 bytes */
+    uint32_t rx_bad_swarm, rx_bad_version, rx_bad_type, rx_bad_payload;
+    uint32_t rx_peers_full;          /* valid frames from a new MAC dropped: the table is full */
+    uint32_t rx_seq_dup, rx_seq_old; /* stream frames dropped as duplicates / late */
+    uint32_t rx_dup_id;
+    /* peers */
+    uint32_t peer_joins, peer_leaves, peer_id_changes;
+} sw_mesh_counters_t;
+
+typedef enum {
+    SW_MESH_OK = 0,
+    SW_MESH_E_ARG,
+    SW_MESH_E_NO_PEER,   /* unicast to a MAC that is not a live peer (unknown, or it left) */
+    SW_MESH_E_TOO_BIG,
+    SW_MESH_E_NO_ID,     /* tx_requires_id and our id is empty */
+    SW_MESH_E_RADIO      /* radio_send returned false */
+} sw_mesh_err_t;
+
+typedef struct {
+    const sw_mesh_hal_t  *hal;
+    void                 *hctx;
+    const sw_mesh_sink_t *sink;
+    void                 *sctx;
+    sw_mesh_cfg_t         cfg;
+    uint8_t               own[SW_MAC_LEN];
+    char                  id[SW_ID_MAX + 1];
+    sw_peers_t            peers;
+    sw_timebase_t         tb;
+    sw_ranging_t          ranging;
+    uint16_t              bseq;          /* broadcast-stream sequence (announce, state, broadcast msg) */
+    uint16_t              useq;          /* unicast message counter */
+    uint32_t              next_announce_ms, next_state_ms;
+    bool                  state_valid;
+    uint16_t              state_len;
+    uint32_t              state_set_ms;
+    uint8_t               state[SW_AIR_STATE_MAX];
+    uint8_t               txbuf[SW_AIR_FRAME_MAX];
+    sw_mesh_counters_t    cnt;
+} sw_mesh_t;
+
+/* Start the engine: validates cfg (false = rejected, engine unusable), reads the own MAC, empty id, no state.
+ * The first tick announces. Re-init = a node reset: all seq/peers/time-base state starts again. */
+bool sw_mesh_init(sw_mesh_t *m, const sw_mesh_cfg_t *cfg, const sw_mesh_hal_t *hal, void *hctx,
+                  const sw_mesh_sink_t *sink, void *sctx);
+/* Change the tunables on a running engine (peers, offset, seq state stay). false = rejected, nothing changed. */
+bool sw_mesh_set_config(sw_mesh_t *m, const sw_mesh_cfg_t *cfg);
+const sw_mesh_cfg_t *sw_mesh_config(const sw_mesh_t *m);
+
+/* From the radio's receive callback. rssi in dBm. Never trusts len or content. */
+void sw_mesh_on_radio_rx(sw_mesh_t *m, const uint8_t src[SW_MAC_LEN], int8_t rssi, const uint8_t *buf, size_t len);
+/* From the radio's send-status callback: the MAC-level result of a frame sent to dst (broadcast MAC: counted only). */
+void sw_mesh_on_send_status(sw_mesh_t *m, const uint8_t dst[SW_MAC_LEN], bool ok);
+void sw_mesh_tick(sw_mesh_t *m);
+
+/* "" or [A-Z0-9_]{1,16}. The next announce carries it. false if invalid (id unchanged). */
+bool sw_mesh_set_id(sw_mesh_t *m, const char *id);
+const char *sw_mesh_get_id(const sw_mesh_t *m);
+/* The Pi's latest state. 0..SW_AIR_STATE_MAX bytes; len 0 clears it (nothing is broadcast). Each call restarts the
+ * state age. False if too long. */
+bool sw_mesh_set_state(sw_mesh_t *m, const uint8_t *blob, size_t len);
+bool sw_mesh_state_fresh(const sw_mesh_t *m);          /* a state exists and is not older than state_max_age_ms */
+
+/* Unicast to a live peer. seq_out (may be NULL) gets the unicast counter value the frame carries. */
+sw_mesh_err_t sw_mesh_send(sw_mesh_t *m, const uint8_t dst[SW_MAC_LEN], const uint8_t *payload, size_t len, uint16_t *seq_out);
+/* Broadcast message (part of the broadcast stream). */
+sw_mesh_err_t sw_mesh_broadcast(sw_mesh_t *m, const uint8_t *payload, size_t len, uint16_t *seq_out);
+
+/* peer table read API */
+unsigned sw_mesh_peer_count(const sw_mesh_t *m);
+const sw_peer_t *sw_mesh_peer_at(const sw_mesh_t *m, unsigned n);                      /* n-th live peer or NULL */
+const sw_peer_t *sw_mesh_peer_find(const sw_mesh_t *m, const uint8_t mac[SW_MAC_LEN]);
+const sw_peer_t *sw_mesh_peer_find_id(const sw_mesh_t *m, const char *id);
+
+const sw_mesh_counters_t *sw_mesh_counters(const sw_mesh_t *m);
+void sw_mesh_counters_clear(sw_mesh_t *m);
+
+/* time base */
+uint32_t sw_mesh_time_now(const sw_mesh_t *m);
+bool sw_mesh_time_synced(const sw_mesh_t *m);
+const uint8_t *sw_mesh_time_reference(const sw_mesh_t *m);
+const sw_ranging_t *sw_mesh_ranging(const sw_mesh_t *m);
+
+#ifdef __cplusplus
+}
+#endif

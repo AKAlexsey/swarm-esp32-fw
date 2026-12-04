@@ -1,0 +1,439 @@
+#include "sw_mesh.h"
+
+#include <string.h>
+
+static const uint8_t BCAST_MAC[SW_MAC_LEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+
+static int32_t tdiff(uint32_t a, uint32_t b)
+{
+    return (int32_t)(a - b);
+}
+
+static uint32_t now(const sw_mesh_t *m)
+{
+    return m->hal->now_ms(m->hctx);
+}
+
+static uint32_t state_period_ms(const sw_mesh_cfg_t *c)
+{
+    return (1000u + c->state_rate_hz / 2u) / c->state_rate_hz;   /* only called with state_rate_hz > 0 */
+}
+
+/* a schedule slot at *next is due at `t`: advance it by one period, re-anchor if we are more than a period late */
+static bool slot_due(uint32_t *next, uint32_t t, uint32_t period)
+{
+    if (tdiff(t, *next) < 0) {
+        return false;
+    }
+    *next += period;
+    if (tdiff(t, *next) >= 0) {
+        *next = t + period;
+    }
+    return true;
+}
+
+static void refresh_candidate(sw_mesh_t *m, uint32_t t)
+{
+    sw_timebase_set_lowest_peer(&m->tb, sw_peers_lowest_mac(&m->peers), t);
+}
+
+bool sw_mesh_init(sw_mesh_t *m, const sw_mesh_cfg_t *cfg, const sw_mesh_hal_t *hal, void *hctx,
+                  const sw_mesh_sink_t *sink, void *sctx)
+{
+    if (m == NULL || cfg == NULL || hal == NULL || hal->radio_send == NULL || hal->now_ms == NULL ||
+        hal->own_mac == NULL || sw_mesh_cfg_validate(cfg) != SW_CFG_OK) {
+        return false;
+    }
+    memset(m, 0, sizeof *m);
+    m->hal = hal;
+    m->hctx = hctx;
+    m->sink = sink;
+    m->sctx = sctx;
+    m->cfg = *cfg;
+    hal->own_mac(hctx, m->own);
+    uint32_t t = now(m);
+    sw_peers_init(&m->peers);
+    sw_timebase_init(&m->tb, &m->cfg, m->own, t);
+    sw_ranging_init(&m->ranging);
+    m->next_announce_ms = t;
+    m->next_state_ms = t;
+    return true;
+}
+
+bool sw_mesh_set_config(sw_mesh_t *m, const sw_mesh_cfg_t *cfg)
+{
+    if (cfg == NULL || sw_mesh_cfg_validate(cfg) != SW_CFG_OK) {
+        return false;
+    }
+    m->cfg = *cfg;
+    sw_timebase_configure(&m->tb, &m->cfg);
+    return true;
+}
+
+const sw_mesh_cfg_t *sw_mesh_config(const sw_mesh_t *m)
+{
+    return &m->cfg;
+}
+
+/* ------------------------------------------------------------------ tx */
+
+static bool tx_allowed(sw_mesh_t *m)
+{
+    if (m->cfg.tx_requires_id && m->id[0] == '\0') {
+        m->cnt.tx_blocked_no_id++;
+        return false;
+    }
+    return true;
+}
+
+static sw_mesh_err_t tx_frame(sw_mesh_t *m, const uint8_t *dst, const sw_air_frame_t *f)
+{
+    int n = sw_air_encode(m->txbuf, sizeof m->txbuf, m->cfg.swarm_id, f);
+    if (n <= 0) {
+        return SW_MESH_E_ARG;     /* callers validate sizes first, so this means a programming error */
+    }
+    if (!m->hal->radio_send(m->hctx, dst, m->txbuf, (size_t)n)) {
+        m->cnt.tx_radio_fail++;
+        return SW_MESH_E_RADIO;
+    }
+    return SW_MESH_OK;
+}
+
+static void tx_announce(sw_mesh_t *m, uint32_t t)
+{
+    if (!tx_allowed(m)) {
+        return;
+    }
+    sw_air_frame_t f;
+    memset(&f, 0, sizeof f);
+    f.type = SW_AIR_ANNOUNCE;
+    f.flags = sw_timebase_is_synced(&m->tb, t) ? SW_AIR_F_TIME_VALID : 0;
+    f.seq = m->bseq;
+    f.mesh_time_ms = sw_timebase_now(&m->tb, t);
+    f.caps = sw_ranging_caps(&m->ranging);
+    memcpy(f.id, m->id, sizeof f.id);
+    if (tx_frame(m, NULL, &f) == SW_MESH_OK) {
+        m->bseq++;
+        m->cnt.tx_announce++;
+    }
+}
+
+static void tx_state(sw_mesh_t *m, uint32_t t)
+{
+    if (!m->state_valid) {
+        return;                                         /* nothing to advertise */
+    }
+    int32_t age = tdiff(t, m->state_set_ms);
+    if (age < 0 || (uint32_t)age > m->cfg.state_max_age_ms) {
+        m->cnt.state_stale_skips++;                     /* the Pi went quiet: do not keep advertising old data */
+        return;
+    }
+    if (!tx_allowed(m)) {
+        return;
+    }
+    sw_air_frame_t f;
+    memset(&f, 0, sizeof f);
+    f.type = SW_AIR_STATE;
+    f.seq = m->bseq;
+    f.age_ms = (uint16_t)age;                           /* <= state_max_age_ms <= 60000: fits u16 */
+    f.data = m->state;
+    f.len = m->state_len;
+    if (tx_frame(m, NULL, &f) == SW_MESH_OK) {
+        m->bseq++;
+        m->cnt.tx_state++;
+    }
+}
+
+static void on_leave_cb(void *ctx, const sw_peer_t *p)
+{
+    sw_mesh_t *m = ctx;
+    m->cnt.peer_leaves++;
+    if (m->sink != NULL && m->sink->on_peer_leave != NULL) {
+        m->sink->on_peer_leave(m->sctx, p);
+    }
+}
+
+void sw_mesh_tick(sw_mesh_t *m)
+{
+    uint32_t t = now(m);
+
+    if (sw_peers_expire(&m->peers, t, m->cfg.peer_timeout_ms, on_leave_cb, m) > 0) {
+        refresh_candidate(m, t);
+    }
+    sw_timebase_tick(&m->tb, t);
+    sw_ranging_tick(&m->ranging, sw_timebase_now(&m->tb, t));
+
+    if (slot_due(&m->next_announce_ms, t, m->cfg.announce_ms)) {
+        tx_announce(m, t);
+    }
+    if (m->cfg.state_rate_hz > 0 && slot_due(&m->next_state_ms, t, state_period_ms(&m->cfg))) {
+        tx_state(m, t);
+    }
+}
+
+/* ------------------------------------------------------------------ rx */
+
+void sw_mesh_on_radio_rx(sw_mesh_t *m, const uint8_t src[SW_MAC_LEN], int8_t rssi, const uint8_t *buf, size_t len)
+{
+    if (src == NULL) {
+        return;
+    }
+    if (sw_mac_equal(src, m->own)) {
+        m->cnt.rx_own++;
+        return;
+    }
+    sw_air_frame_t f;
+    switch (sw_air_decode(buf, len, m->cfg.swarm_id, &f)) {
+    case SW_AIR_OK:        break;
+    case SW_AIR_E_SHORT:
+    case SW_AIR_E_LONG:    m->cnt.rx_bad_len++; return;
+    case SW_AIR_E_SWARM:   m->cnt.rx_bad_swarm++; return;
+    case SW_AIR_E_VERSION: m->cnt.rx_bad_version++; return;
+    case SW_AIR_E_TYPE:    m->cnt.rx_bad_type++; return;
+    default:               m->cnt.rx_bad_payload++; return;
+    }
+
+    uint32_t t = now(m);
+    sw_peers_rx_t r;
+    if (!sw_peers_rx(&m->peers, &m->cfg, src, rssi, t, sw_air_in_stream(f.type, f.flags), f.seq, &r)) {
+        m->cnt.rx_peers_full++;
+        return;
+    }
+    m->cnt.rx_ok++;
+    sw_peer_t *p = r.peer;
+
+    if (r.seq == SW_SEQ_DUP) {
+        m->cnt.rx_seq_dup++;
+        return;                                      /* a repeated frame: already handled, do not deliver twice */
+    }
+    /* A frame that arrives late (reordered) was already counted by the peer table. Stale data must not overwrite
+     * newer data, so only an opaque broadcast MSG is still delivered; ANNOUNCE and STATE are dropped. */
+    if (r.seq == SW_SEQ_OLD) {
+        m->cnt.rx_seq_old++;
+        if (f.type != SW_AIR_MSG) {
+            return;
+        }
+    }
+
+    if (r.is_new) {
+        if (f.type == SW_AIR_ANNOUNCE) {
+            sw_peers_set_id(p, f.id, NULL);          /* a new peer joins with the id it announced */
+        }
+        m->cnt.peer_joins++;
+        refresh_candidate(m, t);
+        if (m->sink != NULL && m->sink->on_peer_join != NULL) {
+            m->sink->on_peer_join(m->sctx, p);
+        }
+    } else if (f.type == SW_AIR_ANNOUNCE) {
+        char old[SW_ID_MAX + 1];
+        if (sw_peers_set_id(p, f.id, old)) {
+            m->cnt.peer_id_changes++;
+            if (m->sink != NULL && m->sink->on_peer_id != NULL) {
+                m->sink->on_peer_id(m->sctx, p, old);
+            }
+        }
+    }
+
+    switch (f.type) {
+    case SW_AIR_ANNOUNCE:
+        if (f.id[0] != '\0' && (strcmp(f.id, m->id) == 0 || sw_peers_find_id(&m->peers, f.id, src) != NULL)) {
+            m->cnt.rx_dup_id++;
+            if (m->sink != NULL && m->sink->on_dup_id != NULL) {
+                m->sink->on_dup_id(m->sctx, src, f.id);
+            }
+        }
+        sw_timebase_on_announce(&m->tb, src, f.mesh_time_ms, (f.flags & SW_AIR_F_TIME_VALID) != 0, t);
+        break;
+    case SW_AIR_STATE:
+        if (m->sink != NULL && m->sink->on_state != NULL) {
+            m->sink->on_state(m->sctx, src, f.age_ms, f.data, f.len, rssi);
+        }
+        break;
+    case SW_AIR_MSG:
+        if (m->sink != NULL && m->sink->on_msg != NULL) {
+            m->sink->on_msg(m->sctx, src, (f.flags & SW_AIR_F_UNICAST) != 0, f.seq, f.data, f.len, rssi);
+        }
+        break;
+    default:   /* reserved ranging block */
+        sw_ranging_on_frame(&m->ranging, f.type, src, f.data, f.len);
+        break;
+    }
+}
+
+void sw_mesh_on_send_status(sw_mesh_t *m, const uint8_t dst[SW_MAC_LEN], bool ok)
+{
+    if (dst == NULL) {
+        return;
+    }
+    if (sw_mac_equal(dst, BCAST_MAC)) {
+        if (ok) {
+            m->cnt.tx_status_bcast_ok++;
+        } else {
+            m->cnt.tx_status_bcast_fail++;
+        }
+        return;
+    }
+    if (!sw_peers_tx_status(&m->peers, dst, ok)) {
+        m->cnt.tx_status_unknown++;
+        return;
+    }
+    if (ok) {
+        m->cnt.tx_status_uni_ok++;
+    } else {
+        m->cnt.tx_status_uni_fail++;
+    }
+}
+
+/* ------------------------------------------------------------------ API */
+
+bool sw_mesh_set_id(sw_mesh_t *m, const char *id)
+{
+    if (id == NULL || !sw_air_id_valid(id)) {
+        return false;
+    }
+    strcpy(m->id, id);     /* length checked by sw_air_id_valid: at most SW_ID_MAX characters */
+    return true;
+}
+
+const char *sw_mesh_get_id(const sw_mesh_t *m)
+{
+    return m->id;
+}
+
+bool sw_mesh_set_state(sw_mesh_t *m, const uint8_t *blob, size_t len)
+{
+    if (len > SW_AIR_STATE_MAX || (len > 0 && blob == NULL)) {
+        return false;
+    }
+    if (len == 0) {
+        m->state_valid = false;
+        m->state_len = 0;
+        return true;
+    }
+    memcpy(m->state, blob, len);
+    m->state_len = (uint16_t)len;
+    m->state_valid = true;
+    m->state_set_ms = now(m);
+    return true;
+}
+
+bool sw_mesh_state_fresh(const sw_mesh_t *m)
+{
+    if (!m->state_valid) {
+        return false;
+    }
+    int32_t age = tdiff(now(m), m->state_set_ms);
+    return age >= 0 && (uint32_t)age <= m->cfg.state_max_age_ms;
+}
+
+sw_mesh_err_t sw_mesh_send(sw_mesh_t *m, const uint8_t dst[SW_MAC_LEN], const uint8_t *payload, size_t len, uint16_t *seq_out)
+{
+    if (dst == NULL || (len > 0 && payload == NULL)) {
+        return SW_MESH_E_ARG;
+    }
+    if (len > SW_AIR_PAYLOAD_MAX) {
+        return SW_MESH_E_TOO_BIG;
+    }
+    if (sw_peers_find(&m->peers, dst) == NULL) {
+        return SW_MESH_E_NO_PEER;
+    }
+    if (!tx_allowed(m)) {
+        return SW_MESH_E_NO_ID;
+    }
+    sw_air_frame_t f;
+    memset(&f, 0, sizeof f);
+    f.type = SW_AIR_MSG;
+    f.flags = SW_AIR_F_UNICAST;
+    f.seq = m->useq;
+    f.data = payload;
+    f.len = len;
+    sw_mesh_err_t e = tx_frame(m, dst, &f);
+    if (e != SW_MESH_OK) {
+        return e;
+    }
+    if (seq_out != NULL) {
+        *seq_out = m->useq;
+    }
+    m->useq++;
+    m->cnt.tx_msg_uni++;
+    return SW_MESH_OK;
+}
+
+sw_mesh_err_t sw_mesh_broadcast(sw_mesh_t *m, const uint8_t *payload, size_t len, uint16_t *seq_out)
+{
+    if (len > 0 && payload == NULL) {
+        return SW_MESH_E_ARG;
+    }
+    if (len > SW_AIR_PAYLOAD_MAX) {
+        return SW_MESH_E_TOO_BIG;
+    }
+    if (!tx_allowed(m)) {
+        return SW_MESH_E_NO_ID;
+    }
+    sw_air_frame_t f;
+    memset(&f, 0, sizeof f);
+    f.type = SW_AIR_MSG;
+    f.seq = m->bseq;
+    f.data = payload;
+    f.len = len;
+    sw_mesh_err_t e = tx_frame(m, NULL, &f);
+    if (e != SW_MESH_OK) {
+        return e;
+    }
+    if (seq_out != NULL) {
+        *seq_out = m->bseq;
+    }
+    m->bseq++;
+    m->cnt.tx_msg_bcast++;
+    return SW_MESH_OK;
+}
+
+unsigned sw_mesh_peer_count(const sw_mesh_t *m)
+{
+    return m->peers.count;
+}
+
+const sw_peer_t *sw_mesh_peer_at(const sw_mesh_t *m, unsigned n)
+{
+    return sw_peers_nth(&m->peers, n);
+}
+
+const sw_peer_t *sw_mesh_peer_find(const sw_mesh_t *m, const uint8_t mac[SW_MAC_LEN])
+{
+    return sw_peers_lookup(&m->peers, mac);
+}
+
+const sw_peer_t *sw_mesh_peer_find_id(const sw_mesh_t *m, const char *id)
+{
+    return sw_peers_find_id(&m->peers, id, NULL);
+}
+
+const sw_mesh_counters_t *sw_mesh_counters(const sw_mesh_t *m)
+{
+    return &m->cnt;
+}
+
+void sw_mesh_counters_clear(sw_mesh_t *m)
+{
+    memset(&m->cnt, 0, sizeof m->cnt);
+}
+
+uint32_t sw_mesh_time_now(const sw_mesh_t *m)
+{
+    return sw_timebase_now(&m->tb, now(m));
+}
+
+bool sw_mesh_time_synced(const sw_mesh_t *m)
+{
+    return sw_timebase_is_synced(&m->tb, now(m));
+}
+
+const uint8_t *sw_mesh_time_reference(const sw_mesh_t *m)
+{
+    return sw_timebase_reference_mac(&m->tb);
+}
+
+const sw_ranging_t *sw_mesh_ranging(const sw_mesh_t *m)
+{
+    return &m->ranging;
+}
