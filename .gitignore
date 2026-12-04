@@ -13,3 +13,4 @@ __pycache__/
 /test/build/
 .vscode/
 /version.txt
+/test/build_cov/

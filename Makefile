@@ -3,12 +3,15 @@
 PIO ?= .venv/bin/pio
 PY  ?= .venv/bin/python
 
-.PHONY: build test sim-check package clean
+.PHONY: build test fuzz sim-check package clean
 build:
 	$(PIO) run
 
 test:            ## host unit tests (gcc + ASan/UBSan), no ESP-IDF needed
 	$(MAKE) -C test test
+
+fuzz:            ## mesh fuzzers only, 1e6 iterations each (make fuzz FUZZ_ITER=n)
+	$(MAKE) -C test fuzz FUZZ_ITER=$(or $(FUZZ_ITER),1000000)
 
 sim-check:       ## tools/smoke.py and tools/ota_send.py against the host simulator (pty)
 	test/sim_check.sh

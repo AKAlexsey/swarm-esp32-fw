@@ -21,3 +21,8 @@ void test_otl(void);
 void test_nvs_policy(void);
 void test_session(void);
 void test_ota_backend(void);
+void test_mesh_air(void);
+void test_mesh_peers(void);
+void test_mesh_engine(void);
+void test_mesh_sim(void);
+void test_mesh_fuzz(void);
