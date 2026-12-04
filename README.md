@@ -14,6 +14,7 @@ messages (plus the ROM boot banner, which cannot be silenced on an ESP32).
 |---|---|
 | `components/link/` | **Pure C**, no ESP-IDF: CRC-32, input splitter (`sw_lp`), strict JSON (`sw_mj`), command validation (`sw_cmd`), writers (`sw_fmt`), OTA decisions (`sw_otl`), protocol session (`sw_session`, hardware via a `sw_hal_t` vtable) |
 | `components/identity/` | fw / MAC / reset reason, drone id in NVS, per-slot image hash |
+| `components/mesh/` | **Pure C**, no ESP-IDF, no Wi-Fi: ESP-NOW mesh core behind `sw_mesh_hal_t` / `sw_mesh_sink_t` vtables: air frame codec (`sw_air`), peer table (`sw_peers`), engine (`sw_mesh`), config (`sw_mesh_cfg`), time base (`sw_timebase`), empty ranging module (`sw_ranging`). Not wired to the radio yet (F3), so it is not linked into the image |
 | `components/ota/` | `esp_ota_*` backend, mbedTLS SHA-256, 30 s rollback deadline |
 | `src/` | `app_main`, UART0 HAL |
 | `test/` | host unit tests (gcc, ASan/UBSan) + a host simulator |
@@ -35,7 +36,9 @@ The first `pio run` downloads the toolchain and ESP-IDF into `~/.platformio` (ab
 
 ```bash
 .venv/bin/pio run            # or: make build   -> .pio/build/esp32dev/firmware.bin
-make test                    # host unit tests (incl. ota_backend.c against fake ESP-IDF headers), ~3 s
+make test                    # host unit tests (link + mesh, incl. ota_backend.c against fake ESP-IDF headers), ~4 s
+make fuzz [FUZZ_ITER=n]      # only the mesh fuzzers (decoder, on_radio_rx), 1e6 iterations each by default
+make -C test coverage        # gcov line/branch coverage of components/mesh/ (test/build_cov/*.gcov)
 make sim-check               # tools/smoke.py + tools/ota_send.py (all fault modes) against the host simulator
 make package                 # dist/{firmware.bin,firmware-merged.bin,VERSION,SHA256SUMS}
 ```
@@ -99,6 +102,141 @@ Check any image with `python3 tools/image_info.py .pio/build/esp32dev/firmware.b
 | `set_id` cannot be persisted (NVS unavailable) | `error` / `storage`, `cmd:"set_id"`; the id in memory is unchanged |
 | `reboot` during an OTA | the OTA is aborted first, then `rebooting` |
 | Invalid UTF-8, `\u0000`, lone surrogate in a JSON string | `bad_json` |
+
+## Mesh core (`components/mesh/`, task F1)
+
+Pure C11 behind two vtables, so the same code runs on the ESP32 (ESP-NOW glue, task F3) and in `make test`. Nothing here
+initialises Wi-Fi or touches UART0, and nothing speaks the Pi contract: the mesh reports through `sw_mesh_sink_t`
+callbacks and is driven by a C API (`sw_mesh_init`, `_on_radio_rx`, `_on_send_status`, `_tick`, `_set_id`,
+`_set_state`, `_send`, `_broadcast`, the peer read API, `_counters`). The UART v2 JSON is task F2.
+`sw_mesh_t` is about 2 KB of static RAM; the six objects are about 5.7 KB of code.
+
+### Air protocol (ESP-NOW payload, firmware to firmware; air version 1)
+
+Little endian, written and read field by field (never a struct cast). Whole frame at most **250 bytes** (the ESP-NOW v1
+limit). The sender is identified by the source MAC the radio reports, so the MAC is not in the frame.
+
+| Offset | Len | Field | Meaning |
+|---|---|---|---|
+| 0 | 2 | `swarm_id` | u16, default `0x5357`. Another value: dropped, counted (`rx_bad_swarm`) |
+| 2 | 1 | `version` | `1`. Anything else: dropped, counted (`rx_bad_version`) |
+| 3 | 1 | `type` | see below. Unknown: dropped, counted (`rx_bad_type`) |
+| 4 | 1 | `flags` | `0x01` UNICAST (MSG addressed to one peer), `0x02` TIME_VALID (ANNOUNCE: sender's mesh time is synchronised) |
+| 5 | 2 | `seq` | u16 per sender, see below |
+| 7 | n | payload | n = frame length - 7, at most 243 (`SW_AIR_PAYLOAD_MAX`) |
+
+| `type` | Name | Payload |
+|---|---|---|
+| `0x01` | ANNOUNCE | `mesh_time` u32 (off 7), `caps` u16 (off 11, bit 0 = ranging capable, 0 for now), `id_len` u8 (off 13, 0..16), `id[id_len]` (off 14, `[A-Z0-9_]`, no NUL). Exactly `14 + id_len` bytes, at most 30 |
+| `0x02` | STATE | `age_ms` u16 (off 7: how old the blob was when it went on air), `blob` (off 9, 0..241 bytes, opaque, from the Pi) |
+| `0x03` | MSG | opaque, 0..243 bytes. Flag UNICAST set: one peer; clear: broadcast |
+| `0x10`..`0x1F` | reserved for ranging | opaque, handed to `sw_ranging`. Named: `0x10` RANGE_POLL, `0x11` RANGE_RESP, `0x12` RANGE_FINAL, `0x13` RANGE_REPORT, `0x14` RANGE_SCHED (schedule / slot frame); the rest count as "other" |
+
+`seq`: ANNOUNCE, STATE and broadcast MSG share **one** per-sender counter (the broadcast stream), so a gap seen by a
+receiver means lost frames. A unicast MSG carries a separate per-sender unicast counter (the MAC layer acknowledges and
+retries unicast, `tx_ok` / `tx_fail` count the result). Ranging frames carry seq 0 and are not in the stream.
+Receiver rules (`d = seq - last_seq` mod 2^16): `d == 0` duplicate, dropped; `1..64` accepted, `d-1` counted as lost;
+up to 8 behind: a late frame (a frame never seen before is accepted, **un-counted as lost**, and only a broadcast MSG is
+still delivered; late ANNOUNCE and STATE are dropped so stale data never overwrites newer data; one seen before is a
+duplicate); anything else is a resync (the sender restarted), no loss counted.
+Known limit: a sender that restarts while its seq is still below 8 has its first few frames treated as late/duplicate.
+
+Examples (swarm `0x5357`): ANNOUNCE `DRONE_1`, seq 0x0102, mesh time 0x01020304, TIME_VALID, 21 bytes:
+`57 53 01 01 02 02 01 04 03 02 01 00 00 07 44 52 4F 4E 45 5F 31`; STATE seq 3, age 40, blob `AA BB CC`, 12 bytes:
+`57 53 01 02 00 03 00 28 00 AA BB CC`.
+Decoding is total: any input of 0..250 bytes (and longer, rejected) gives a frame or an error code and never reads out
+of bounds (fuzzed, below). `decode` then `encode` reproduces every valid input byte for byte.
+
+### Mesh behaviour and defaults
+
+Every tunable is in `sw_mesh_cfg_t`; the defaults and the valid ranges are macros at the top of
+`components/mesh/include/sw_mesh_cfg.h` and nowhere else; `sw_mesh_cfg_validate()` returns the first bad field.
+`channel` and `tx_power_qdbm` are only stored and validated; F3 applies them to the radio. F3 tunes the numbers on hardware.
+
+| Field | Default (range) | Why |
+|---|---|---|
+| `channel` | 1 (1..13) | Spec Appendix A: a fixed channel at a band edge (1 or 13). ELRS hops over the whole band, so no channel avoids it; the edge keeps ESP-NOW off the middle. F3 measures 1 against 13 |
+| `tx_power_qdbm` | 32 = 8 dBm (8..84, units of `esp_wifi_set_max_tx_power`) | Reduced power for ELRS/GPS coexistence; a swarm flying indoors needs metres, not hundreds of metres. F3 finds the lowest power with clean links |
+| `swarm_id` | `0x5357` ("SW") | Frames of another swarm are dropped, so two test setups in one room do not mix |
+| `announce_ms` | 500 (50..60000) | Discovery within `2 x announce_ms` (tested); an ANNOUNCE is 14..30 payload bytes, so negligible airtime |
+| `peer_timeout_ms` | 2000 (`>= 2 x announce_ms`, at most 600000) | 4 announce periods: three announces in a row can be lost. Any valid frame refreshes last-seen, and state frames arrive at 10 Hz. A peer leaves when silent for MORE than this |
+| `state_rate_hz` | 10 (0..50; 0 = never) | The plan wants 10-20 Hz. 5 drones x 10 Hz x about 100 bytes is about 5 % of the channel |
+| `state_max_age_ms` | 500 (1..60000) | Five state periods. A state older than this is **not** re-broadcast and `state_stale_skips` counts it, so a drone whose Pi died stops advertising an old position (its announces go on) |
+| `tx_requires_id` | false | F1: an empty id still announces (the N1 draft wants silence with an empty id; this switch is for that) |
+| `rssi_smooth_shift` | 2 (0..6) | `avg += (rssi - avg) / 4`; kept in 1/8 dB internally |
+| `seq_gap_max` / `seq_reorder_win` | 64 / 8 (win 0..31) | A forward jump up to 64 is loss, beyond it a sender restart (resync). 8 frames of reordering is tolerated (the window is a 32-bit bitmap per peer) |
+| `timebase_hold_ms` | 1000 (0..60000) | A cold-started lowest MAC waits two announce periods for a running swarm before it becomes the time origin |
+| `timebase_jump_ms` / `timebase_smooth_shift` | 100 / 2 | An offset error above 100 ms is adopted at once, a smaller one is smoothed by 1/4 per announce |
+
+Behaviour (all in `sw_mesh_tick`, safe at any cadence; at 100 ms or faster the rates are exact, a late tick sends at most
+one frame per due item and re-anchors the schedule, with no catch-up burst):
+* **announce** every `announce_ms` (the first tick announces), carrying the id, the mesh time and the TIME_VALID flag;
+* **state** every `1/state_rate_hz` while the last `set_state` is at most `state_max_age_ms` old; each `set_state`
+  restarts the age; `set_state` with length 0 clears it;
+* a **peer table** of 16 entries (`SW_PEERS_MAX`, below the ESP-NOW limit of 20 unencrypted peers) with MAC, id,
+  first/last seen, last and smoothed RSSI, rx frames, stream frames, lost, duplicates, late, resyncs, unicast tx ok/fail;
+* **join** on the first valid frame from a new MAC, **leave** after `peer_timeout_ms` of silence (a later frame is a new
+  join, with fresh statistics), **id changed** when the same MAC announces another id (also `""` to the first id), and
+  **dup id** when an ANNOUNCE carries an id that another MAC (or we) already use (reported, the frames are still processed);
+* a full table ignores a new MAC and counts it (`rx_peers_full`); a live peer is never evicted; our own MAC is ignored;
+* `send(dst)` fails with `E_NO_PEER` for an unknown or left peer, `E_TOO_BIG` above 243 bytes; `broadcast` is part of the
+  broadcast stream; `on_send_status` feeds the per-peer unicast counters;
+* every dropped frame is counted by cause: own, bad length, swarm, version, type, payload, table full, duplicate, late.
+
+**Time base** (`sw_timebase`, nothing schedules with it yet): mesh time = local ms + offset. The reference is the live
+node with the lowest MAC (own MAC included); everyone else takes its offset from the reference's ANNOUNCE. A node with no
+offset adopts the time of the first valid announce it hears (a new node, even one with the lowest MAC, joins the running
+time instead of resetting it); with nobody heard it becomes the origin after `timebase_hold_ms`. When the reference
+leaves, the next lowest MAC becomes reference and keeps its offset (no jump on that node), the others follow its next
+announce, and everybody stays "synced" for one more timeout meanwhile. The offset is not corrected for the one-way
+latency, so a follower lags its reference by that latency (in the simulator with a 1-2 ms air: 2 ms spread over 5 nodes);
+the real figure is F3's measurement, and ranging needs hardware timestamps anyway.
+
+### Pin plan (UWB-ready; README only, no code)
+
+Checked against the **DOIT ESP32 DevKit V1 (30-pin)** and the **ESP32-DevKitC V4** headers (ESP32-WROOM-32 modules; the
+WROVER variants use GPIO16/17 for PSRAM). The firmware itself uses UART0 on GPIO1/3 and no other pin today.
+
+| Signal | GPIO | Why |
+|---|---|---|
+| SPI SCK / MISO / MOSI (VSPI) | 18 / 19 / 23 | The native VSPI IO_MUX pins (full speed, not through the GPIO matrix); on both headers; none is a strapping pin |
+| CS | 4 | VSPI's default CS is GPIO5, a strapping pin (SDIO timing at boot), so CS moves. GPIO4 is not a strapping pin, is on both headers, is an input at reset with no boot signal. (It is an ADC2 pin, irrelevant for a digital CS) |
+| IRQ | 35 | Input only, which is all an IRQ needs; on both headers; no boot function. Input-only pins have **no internal pull**: fit an external pull-down (about 100 k) so the line is defined while the module is unpowered. GPIO34 is equivalent (the N1 draft names 34); one of them goes into the registry |
+| RST | 27 | A plain output, not a strapping pin, floats as an input at reset (no boot signal), on both headers. UWB reset lines are usually open-drain: drive low, then release (open-drain mode or switch to input) |
+| UART2 TX / RX | 17 / 16 | The ESP-IDF default UART2 pins, free on WROOM (labelled TX2/RX2 on the DOIT board) |
+| spare | 25, 26 | Left free for a module WAKEUP / EXTON line if it has one |
+
+Never used: GPIO0, 2, 5, 12, 15 (strapping; GPIO12 selects the flash voltage and must stay unconnected), 6-11 (flash),
+1 and 3 (UART0, the Pi link), 14 (outputs a PWM signal during boot), 34-39 as outputs (input only).
+
+### Tests
+
+`make test`: air codec (round trips of every type, the 250/251 limit, truncation, bad swarm/version/type/payload,
+reserved block), peer table, engine, and a deterministic multi-node simulator (`test/mesh_sim.c`: N real engines on a
+seeded air with clock offsets, loss, delay and jitter). Scenarios: 5 nodes discover each other within `2 x announce_ms`;
+unicast reaches only its target; broadcast reaches everyone; 10 Hz state, +-1 over 10 s; stale state stops; a node reset
+gives leave after the timeout, then a re-join; 20 % random loss measures 19.9 % (every link inside +-5 points); time base
+convergence and reference handover, with clocks that wrap. `test/test_mesh_fuzz.c`: 250 000 decoder inputs and 250 000
+`on_radio_rx` calls (random bytes, bit flips, truncation, extension) on exact-size heap blocks under ASan/UBSan, in about
+1 s. `make -C test coverage`: 99.8 % of the lines in `components/mesh/` (the one uncovered line is the "cannot
+encode our own frame" guard in `tx_frame`, unreachable by construction).
+
+### Open items for F2 and F3
+
+F2 (UART protocol v2, waits for the approved N1 contract):
+* map the sink events and the counters to JSON lines of at most 512 bytes (blobs need base64 or hex; the peer table and the
+  counter struct do not fit one line: page or split them);
+* apply the N1 deltas to the mesh (task F1b): contract defaults and ranges (`announce_ms` 1000, `peer_timeout_ms` 3000,
+  `state_hz` 5, dBm instead of quarter dBm), a sender id in every frame, silence with an empty id (`tx_requires_id`),
+  `dup_id` frames ignored, lost peers kept in the table, reserved ranging types as the contract numbers them, payload
+  limit 180, a per-peer latest-state slot with a rate gate.
+
+F3 (ESP-IDF glue and hardware):
+* Wi-Fi/ESP-NOW init, channel and TX power (`channel`, `tx_power_qdbm` are stored only), the receive queue (one task owns the
+  engine: the receive callback must only enqueue), the send-status callback, add/remove the ESP-NOW peers (20 max; the
+  table keeps 16), the tick task, the real `now_ms` and `own_mac`;
+* measure on two boards: channel 1 against 13, the lowest usable TX power, loss at distance, the real time base error;
+* check that nothing the mesh does disturbs UART0 and that OTA still works with the mesh running.
 
 ## Hardware procedure (run once on the laptop ESP32; repeat it exactly like this)
 
