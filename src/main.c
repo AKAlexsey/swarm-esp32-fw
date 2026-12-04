@@ -1,5 +1,6 @@
 /* swarm-esp32-fw: ESP32 mesh-gateway firmware: UART protocol v1 + OTA with rollback (link task), and the ESP-NOW mesh
- * (components/mesh_esp: its own task, started after the link task so `hello` is never delayed by the radio bring-up).
+ * (components/mesh_esp: its own task, brought up in app_main in parallel to the link task; `hello` waits for the bring-up result,
+ * bounded, because its `caps` must say whether the mesh is really up).
  * The release build adds NO output on UART0: only contract messages. The mesh_dbg lines exist in env:esp32dev_meshtest. */
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
@@ -18,6 +19,8 @@
 #define LINK_TASK_STACK  8192     /* all big buffers are static: no 4 KB arrays on a task stack */
 #define LINK_TASK_PRIO   5
 #define READ_TIMEOUT_MS  20       /* also the cadence of the OTA silence check */
+#define HELLO_MESH_WAIT_MS  1500  /* `hello` waits at most this long for the radio bring-up result (caps), contract 3: hello <= 3 s after reset */
+#define HELLO_MESH_POLL_MS  10
 
 static sw_session_t s_session;    /* ~7 KB: parser + JSON scratch live in BSS */
 static uint8_t s_rx[1024];
@@ -25,9 +28,25 @@ static uint8_t s_rx[1024];
 static char s_line[SW_MSG_MAX];   /* one mesh line on its way to UART0 */
 #endif
 
+#if !SW_MESHTEST
+/* `hello` carries `caps`, which must say whether the mesh is really up (contract 3, 11). The radio bring-up (mesh_esp_start, in
+ * app_main, in parallel to this task) takes a few hundred ms; wait for its result, but never longer than HELLO_MESH_WAIT_MS so a
+ * stuck bring-up cannot push `hello` past the contract's 3 s. A bring-up that is still running at the deadline is reported as no
+ * mesh (`caps` ["ota"]): never claim what is not there. `info` always reports the live state. */
+static void wait_for_mesh_result(void)
+{
+    for (uint32_t waited = 0; !mesh_esp_start_done() && waited < HELLO_MESH_WAIT_MS; waited += HELLO_MESH_POLL_MS) {
+        vTaskDelay(pdMS_TO_TICKS(HELLO_MESH_POLL_MS));
+    }
+}
+#endif
+
 static void link_task(void *arg)
 {
     (void)arg;
+#if !SW_MESHTEST
+    wait_for_mesh_result();
+#endif
     sw_session_send_hello(&s_session);              /* exactly once, at 115200 */
     for (;;) {
 #if SW_MESHTEST

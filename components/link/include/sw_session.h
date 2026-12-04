@@ -55,6 +55,9 @@ typedef struct {
     /* true from ota_begin (before `ota_ready` is written) until the OTA ends in ota_error / ota_aborted / a timeout: the mesh
      * is paused, so no mesh line may reach the UART and no radio frame is sent. Not called when a reboot ends the OTA. */
     void (*pause)(void *ctx, bool paused);
+    /* Optional (NULL = up). true while the mesh really runs (the radio came up); false = the radio bring-up failed: `hello` and `info`
+     * then say caps ["ota"] and every mesh command answers `busy`. Must be final before sw_session_send_hello(). */
+    bool (*up)(void *ctx);
 } sw_mesh_link_t;
 
 typedef struct {

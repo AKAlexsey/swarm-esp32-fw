@@ -926,7 +926,7 @@ static const sw_hal_t SHAL = {sf_tx, sf_nop, sf_baud, sf_nop, sf_now, sf_ident, 
                               sf_write, sf_nop, sf_commit, sf_true, sf_sstart, sf_supd, sf_sfin};
 static bool lk_cmd(void *c, const sw_cmd_t *cmd) { (void)c; return sw_mesh_uart_submit(&G.u, cmd); }
 static void lk_pause(void *c, bool p) { (void)c; sw_mesh_uart_pause(&G.u, p); }
-static const sw_mesh_link_t LINK = {lk_cmd, lk_pause};
+static const sw_mesh_link_t LINK = {lk_cmd, lk_pause, NULL};
 static sw_session_t S;
 
 static void sfeed(const char *json) { sw_session_feed(&S, (const uint8_t *)json, strlen(json)); sw_session_feed(&S, (const uint8_t *)"\n", 1); }

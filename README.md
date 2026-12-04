@@ -260,7 +260,8 @@ F3a (ESP-IDF glue, code done; hardware measurements pending, see "ESP32 glue" be
 
 ## UART protocol v2 (task F2)
 
-`hello` and `info` carry `proto` 2 and `caps` `["ota","mesh"]`. Every v1 command answers exactly as before (`make sim-check`
+`hello` and `info` carry `proto` 2 and `caps` `["ota","mesh"]` while the mesh runs, `["ota"]` when the radio bring-up failed (see "`caps` and the
+bring-up order" below). Every v1 command answers exactly as before (`make sim-check`
 and `tools/smoke.py` prove it; the only v1 test expectations that changed are those two fields of `hello`/`info`).
 The commands of contract 8.1 (`mesh_config`, `send`, `set_state`, `peers`, `status`) are validated with the contract's
 `bad_arg` field names and `rid` echo; the events of 8.2 (`rx`, `peer_state`, `peer`, `status`, `error` `dup_id`) come out of the
@@ -317,6 +318,26 @@ queued: 10 + 80 + 9 = **99 ms** (before F2a: 100-ms deadline, 119 ms worst; 110 
 the adversarial cadence (exactly 99 ms), and 400 random arrivals and cycle gaps (never above 100, never below 80). The bound is the
 adapter-to-reply-queue part; the link task then writes the line (at most one 20 ms read wait plus 7 ms of UART time at 115200).
 
+### `caps` and the bring-up order (contract 3, 11)
+
+The Pi treats a firmware without `"mesh"` in `caps` as degraded, so `caps` must tell the truth. `sw_session` asks the mesh link
+(`sw_mesh_link_t.up`, on the ESP32 `mesh_esp_running()`) every time it writes `hello` or `info`: up gives `["ota","mesh"]`, down (or
+no mesh link, as in the meshtest image) gives `["ota"]`, and then every mesh command answers `busy` as before.
+
+`hello` is written once, so its `caps` needs the bring-up result first. **Order in `app_main`:** the link task is still created first and
+the radio is still brought up in `app_main` in parallel, but the link task now waits for `mesh_esp_start_done()` (set when
+`mesh_esp_start` has returned, success or failure) before it writes `hello`, polling every 10 ms for at most `HELLO_MESH_WAIT_MS` =
+1500 ms (`src/main.c`). Why this order and not "bring-up first, then the link task": the wait has a hard cap, so a bring-up that hangs
+cannot push `hello` past the contract's 3 s, which a synchronous start in front of the link task could not promise. The v1 timing is
+kept in the sense that matters: nothing else changes (OTA, UART read loop, rollback deadline), and a board whose radio is fine
+sends `hello` as soon as the radio is up. A bring-up still running at the cap is reported as no mesh (`["ota"]`: never claim what is not there); `info`
+always shows the live state, so the Pi sees the mesh as soon as it is up.
+Time to `hello`: boot to the link task (v1: `hello` 0.22 s after `ota_ok`, measured, which includes the reboot) plus the Wi-Fi/ESP-NOW
+bring-up (computed, not measured: `esp_wifi_init` + start + `esp_now_init` are in the order of 0.2-0.4 s on an ESP32; F3b measures it) and
+never more than 0.22 s + 1.5 s = about 1.7 s, against the 3 s limit. Host proof: `test_session.c` `caps_tests` (up, down, up later,
+no hook, no link), `test_core.c` writers, `smoke_v2.py --no-mesh` against `hostsim --no-mesh` (`make sim-check`), and `smoke.py`
+accepts proto 2 with `["ota"]`.
+
 ### Rules implemented
 
 * **`data` is opaque and forwarded as written.** Pi -> air: the raw bytes of the `data` object are taken from the line (at most 180
@@ -335,7 +356,7 @@ adapter-to-reply-queue part; the link task then writes the line (at most one 20 
   queued `peer_state` lines are dropped (counted), nothing is offered to the UART writer and every mesh command gets
   `{"evt":"error","reason":"busy","cmd":..}`. The queued replies and `peer`/`rx` lines are kept and come out after the resume. The
   OTA timing is the v1 timing: the mesh task never touches the UART and the link task does not write. Without a running mesh (radio
-  bring-up failed) a mesh command is also `busy`.
+  bring-up failed) a mesh command is also `busy`, and `hello`/`info` say `caps` `["ota"]`.
 * **Empty id = silence**: nothing is announced or sent; `send` and `set_state` give `bad_arg` `field:"id"`.
 * **`set_state`** has no reply; the engine broadcasts it at `state_hz` and stops when it is older than `state_max_age_ms`
   (`status.state_stale` counts the skipped broadcasts).
@@ -390,7 +411,7 @@ telemetry, `mesh_esp_stats`).
 
 `mesh_esp.h` is the API (F2 calls it from the link task). Nothing in it prints, and nothing connects to an access point.
 
-**Bring-up** (`mesh_esp_start`, called from `app_main` after the link task exists, so `hello` is never delayed by the radio):
+**Bring-up** (`mesh_esp_start`, called from `app_main` after the link task exists; since F2a `hello` waits for its result, at most 1.5 s, see "`caps` and the bring-up order"):
 `esp_netif_init` + default event loop (no netif is created) -> `esp_wifi_init` -> `esp_wifi_set_storage(RAM)` ->
 `WIFI_MODE_STA` -> `esp_wifi_start` -> `esp_wifi_set_ps(WIFI_PS_NONE)` -> `esp_wifi_set_country_code("DE", false)` (the "01"
 world default allows channels 1..11 only; the country is `MESH_ESP_COUNTRY_DEF` / `mesh_esp_config_t.country`, and start

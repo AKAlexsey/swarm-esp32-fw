@@ -113,7 +113,7 @@ static int jw_end(jw_t *w)
 static void ident_fields(jw_t *w, const sw_ident_t *id)
 {
     jw_key(w, "proto"); jw_i64(w, 2);
-    jw_key(w, "caps"); jw_raw(w, "[\"ota\",\"mesh\"]");
+    jw_key(w, "caps"); jw_raw(w, id->mesh ? "[\"ota\",\"mesh\"]" : "[\"ota\"]");   /* contract 3: "mesh" only if the mesh is really up */
     jw_key(w, "fw");  jw_str(w, id->fw, 0);
     jw_key(w, "sha256"); jw_str(w, id->sha256, 0);
     jw_key(w, "id"); jw_str(w, id->id, 0);

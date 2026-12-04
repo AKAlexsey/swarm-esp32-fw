@@ -141,7 +141,7 @@ static void basic(void)
 {
     reset();
     sw_session_send_hello(&S);
-    CHECK_STR(line_n(0), "{\"evt\":\"hello\",\"proto\":2,\"caps\":[\"ota\",\"mesh\"],\"fw\":\"fwtest\",\"sha256\":\"\",\"id\":\"\",\"mac\":\"AA:BB:CC:00:11:22\","
+    CHECK_STR(line_n(0), "{\"evt\":\"hello\",\"proto\":2,\"caps\":[\"ota\"],\"fw\":\"fwtest\",\"sha256\":\"\",\"id\":\"\",\"mac\":\"AA:BB:CC:00:11:22\","
                          "\"partition\":\"ota_0\",\"ota_pending\":false,\"reset\":\"sw\"}");
     clear_out();
 
@@ -176,6 +176,72 @@ static void basic(void)
     cmd("{\"cmd\":\"reboot\"}");
     CHECK_STR(line_n(0), "{\"evt\":\"rebooting\"}");
     CHECK_STR(F.log, "tx;drain;reboot;");                   /* reply, drain TX, then restart */
+}
+
+/* contract 3, 11: `caps` lists "mesh" only when the mesh really runs; the Pi treats a firmware without it as degraded */
+static int mk_cmds;
+static bool mk_up;
+static bool mk_cmd(void *c, const sw_cmd_t *cmd) { (void)c; (void)cmd; mk_cmds++; return true; }
+static void mk_pause(void *c, bool p) { (void)c; (void)p; }
+static bool mk_upf(void *c) { (void)c; return mk_up; }
+static const sw_mesh_link_t MLINK = {mk_cmd, mk_pause, mk_upf};
+static const sw_mesh_link_t MLINK_NOUP = {mk_cmd, mk_pause, NULL};
+
+#define CAPS_MESH "\"caps\":[\"ota\",\"mesh\"],"
+#define CAPS_OTA  "\"caps\":[\"ota\"],"
+
+static void caps_tests(void)
+{
+    /* mesh up: hello and info say it, mesh commands go to the mesh */
+    reset();
+    sw_session_set_mesh(&S, &MLINK, NULL);
+    mk_up = true; mk_cmds = 0;
+    sw_session_send_hello(&S);
+    CHECK(strstr(line_n(0), "\"proto\":2," CAPS_MESH "\"fw\"") != NULL);
+    cmd("{\"cmd\":\"info\",\"rid\":1}");
+    CHECK(strstr(line_n(1), "\"proto\":2," CAPS_MESH "\"fw\"") != NULL);
+    cmd("{\"cmd\":\"peers\",\"rid\":2}");
+    CHECK_INT(mk_cmds, 1);
+    CHECK_STR(line_n(2), "");                                    /* the reply, if any, comes from the mesh side */
+
+    /* the radio bring-up failed: ["ota"] in hello and info, and every mesh command answers busy without reaching the mesh */
+    reset();
+    sw_session_set_mesh(&S, &MLINK, NULL);
+    mk_up = false; mk_cmds = 0;
+    sw_session_send_hello(&S);
+    CHECK(strstr(line_n(0), "\"proto\":2," CAPS_OTA "\"fw\"") != NULL);
+    cmd("{\"cmd\":\"info\",\"rid\":1}");
+    CHECK(strstr(line_n(1), "\"proto\":2," CAPS_OTA "\"fw\"") != NULL);
+    static const char *const MESH_CMDS[] = {
+        "{\"cmd\":\"peers\",\"rid\":3}", "{\"cmd\":\"status\",\"rid\":3}", "{\"cmd\":\"mesh_config\",\"rid\":3}",
+        "{\"cmd\":\"send\",\"to\":\"*\",\"data\":{},\"rid\":3}", "{\"cmd\":\"set_state\",\"data\":{},\"rid\":3}"};
+    static const char *const NAMES[] = {"peers", "status", "mesh_config", "send", "set_state"};
+    for (unsigned i = 0; i < sizeof MESH_CMDS / sizeof MESH_CMDS[0]; i++) {
+        clear_out();
+        cmd(MESH_CMDS[i]);
+        char want[96];
+        snprintf(want, sizeof want, "{\"evt\":\"error\",\"reason\":\"busy\",\"cmd\":\"%s\",\"rid\":3}", NAMES[i]);
+        CHECK_STR(line_n(0), want);
+    }
+    CHECK_INT(mk_cmds, 0);
+    clear_out();
+    cmd("{\"cmd\":\"ping\",\"rid\":4}");                      /* v1 commands are unaffected */
+    CHECK(strstr(line_n(0), "\"evt\":\"pong\"") != NULL);
+
+    /* `info` reports the live state: a radio that came up after hello (hello waited its bound and said ["ota"]) */
+    mk_up = true;
+    clear_out();
+    cmd("{\"cmd\":\"info\",\"rid\":5}");
+    CHECK(strstr(line_n(0), CAPS_MESH) != NULL);
+
+    /* a link without the optional `up` hook is a mesh that is there; no link at all is no mesh (the test-only image) */
+    reset();
+    sw_session_set_mesh(&S, &MLINK_NOUP, NULL);
+    sw_session_send_hello(&S);
+    CHECK(strstr(line_n(0), CAPS_MESH) != NULL);
+    reset();
+    sw_session_send_hello(&S);
+    CHECK(strstr(line_n(0), CAPS_OTA) != NULL);
 }
 
 static void errors(void)
@@ -546,6 +612,7 @@ static void fuzz_session(void)
 void test_session(void)
 {
     basic();
+    caps_tests();
     errors();
     confirm_tests();
     ota_good(460800, 460800, 1024);

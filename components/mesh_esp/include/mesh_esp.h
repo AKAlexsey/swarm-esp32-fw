@@ -102,6 +102,9 @@ void mesh_esp_config_default(mesh_esp_config_t *c);
  * (every API below then returns false) and nothing is left half-started. */
 esp_err_t mesh_esp_start(const mesh_esp_config_t *c, const char *id);
 bool      mesh_esp_running(void);
+/* true once mesh_esp_start() has returned, success or not (it is the "the bring-up result is known" flag): from then on
+ * mesh_esp_running() is final until a reboot. The link task waits for it, bounded, before it writes `hello` (caps). */
+bool      mesh_esp_start_done(void);
 /* The engine instance: valid (but not initialised) before mesh_esp_start, so a layer above can hold the pointer. Only the mesh
  * task may call engine functions on it once the mesh runs. */
 sw_mesh_t *mesh_esp_engine(void);

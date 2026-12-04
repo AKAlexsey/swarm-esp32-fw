@@ -41,7 +41,13 @@ static void g_pause(void *c, bool paused)
     }
 }
 
-const sw_mesh_link_t g_mesh_link = {g_cmd, g_pause};
+static bool g_up(void *c)
+{
+    (void)c;
+    return s_ready && mesh_esp_running();                /* the radio came up: this is what `caps` says */
+}
+
+const sw_mesh_link_t g_mesh_link = {g_cmd, g_pause, g_up};
 
 void mesh_link_init(void)
 {

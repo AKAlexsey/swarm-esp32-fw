@@ -143,10 +143,23 @@ static void handle_end(sw_session_t *s, const sw_cmd_t *c)
     h->reboot(s->hctx);
 }
 
+/* The identity block for hello/info: from the HAL, plus `caps`. "mesh" is only claimed when a mesh link is installed and says it is up
+ * (contract 3, 11: the Pi treats a firmware without "mesh" as degraded, so a dead radio must not advertise it). */
+static bool mesh_is_up(const sw_session_t *s)
+{
+    return s->mesh != NULL && s->mesh->cmd != NULL && (s->mesh->up == NULL || s->mesh->up(s->mctx));
+}
+
+static void get_ident(sw_session_t *s, sw_ident_t *id)
+{
+    s->hal->get_ident(s->hctx, id);
+    id->mesh = mesh_is_up(s);
+}
+
 /* Contract 8.2a: during an OTA every mesh command gets `busy`. Without a mesh (no radio, queue full) it does too. */
 static void handle_mesh(sw_session_t *s, const sw_cmd_t *c)
 {
-    if (s->ota_active || s->mesh == NULL || s->mesh->cmd == NULL || !s->mesh->cmd(s->mctx, c)) {
+    if (s->ota_active || !mesh_is_up(s) || !s->mesh->cmd(s->mctx, c)) {
         send_line(s, sw_fmt_error(s->out, sizeof s->out, "busy", sw_cmd_name(c->kind), NULL, c->rid));
     }
 }
@@ -158,7 +171,7 @@ static void handle_cmd(sw_session_t *s, const sw_cmd_t *c)
 
     switch (c->kind) {
     case SW_CMD_INFO:
-        h->get_ident(s->hctx, &id);
+        get_ident(s, &id);
         send_line(s, sw_fmt_info(s->out, sizeof s->out, &id, h->now_ms(s->hctx), c->rid));
         break;
     case SW_CMD_PING:
@@ -299,7 +312,7 @@ void sw_session_set_mesh(sw_session_t *s, const sw_mesh_link_t *mesh, void *mctx
 void sw_session_send_hello(sw_session_t *s)
 {
     sw_ident_t id;
-    s->hal->get_ident(s->hctx, &id);
+    get_ident(s, &id);
     send_line(s, sw_fmt_hello(s->out, sizeof s->out, &id));
 }
 

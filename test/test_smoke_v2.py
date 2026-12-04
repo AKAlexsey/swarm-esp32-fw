@@ -29,8 +29,8 @@ class FakeUART:
     It intentionally supports faults that make the complete tool fail, rather than
     asserting that the tool calls a mock implementation in a particular order.
     """
-    def __init__(self, clock, fault=None, peers=False):
-        self.clock, self.fault, self.sim_peers = clock, fault, peers
+    def __init__(self, clock, fault=None, peers=False, no_mesh=False):
+        self.clock, self.fault, self.sim_peers, self.no_mesh = clock, fault, peers, no_mesh
         self.pending = bytearray()
         self.id = ""
         self.cfg = dict(smoke.DEFAULTS, tx_power_dbm=7)
@@ -78,7 +78,7 @@ class FakeUART:
         self.pending.extend((json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n").encode())
 
     def identity(self, evt, rid):
-        self.emit(dict(evt=evt, rid=rid, proto=2, caps=["ota", "mesh"], fw="fake-fixture",
+        self.emit(dict(evt=evt, rid=rid, proto=2, caps=["ota"] if self.no_mesh else ["ota", "mesh"], fw="fake-fixture",
                        sha256="", id=self.id, mac="02:00:00:00:00:01", partition="ota_0", ota_pending=False))
 
     def status(self, rid=None):
@@ -142,7 +142,7 @@ class FakeUART:
                 reply["field"] = field
             self.emit(reply)
 
-        if self.ota_at is not None and cmd in ("mesh_config", "send", "set_state", "peers", "status"):
+        if (self.ota_at is not None or self.no_mesh) and cmd in ("mesh_config", "send", "set_state", "peers", "status"):
             error("busy")
         elif cmd == "info":
             self.identity("info", rid)
@@ -208,13 +208,13 @@ class FakeUART:
         return len(raw)
 
 
-def suite(fault=None, ota=False, peers=False, ctl=False):
+def suite(fault=None, ota=False, peers=False, ctl=False, no_mesh=False):
     clock = Clock()
-    uart = FakeUART(clock, fault, peers)
+    uart = FakeUART(clock, fault, peers, no_mesh)
     output = []
     link = smoke.Link(uart, clock, clock.sleep, output.append)
     args = SimpleNamespace(reset="none", expect_empty_id=True, ota_pause=ota, sim_peers2=peers,
-                           sim_ctl=uart.ctl if ctl else None)
+                           sim_ctl=uart.ctl if ctl else None, no_mesh=no_mesh)
     runner = smoke.Suite(link, args, output.append)
     return runner, uart, output
 
@@ -375,6 +375,19 @@ class SuiteTests(unittest.TestCase):
         leaky_runner.args.sim_ctl = forward_everything
         self.assertEqual(leaky_runner.run(), 1)
         self.assertTrue(any(text.startswith("FAIL ") and "hostile payload" in text for text in output))
+
+    def test_no_mesh_firmware_caps_ota_and_busy(self):
+        runner, uart, output = suite(no_mesh=True)
+        self.assertEqual(runner.run(), 0, "\n".join(text for text in output if text.startswith("FAIL")))
+        self.assertTrue(any(text.startswith("PASS caps == [\"ota\"]") for text in output))
+        self.assertTrue(any("send rejects busy" in text and text.startswith("PASS") for text in output))
+        self.assertEqual(uart.id, "SMOKE_V2")                 # the v1 commands work without a mesh
+        # a firmware that advertises "mesh" with a dead radio (or the reverse) must fail the tool
+        for caps_mesh in (True, False):
+            runner, uart, output = suite(no_mesh=caps_mesh)
+            runner.no_mesh = not caps_mesh
+            self.assertEqual(runner.run(), 1, "caps mismatch must fail")
+            self.assertTrue(any(text.startswith("FAIL caps ==") for text in output))
 
     def test_nonempty_original_id_preserved(self):
         runner, uart, output = suite()

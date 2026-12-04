@@ -24,6 +24,7 @@ typedef struct {
     char partition[17];  /* "ota_0" / "ota_1" (an IDF partition label is up to 16 chars) */
     bool ota_pending;
     char reset[16];      /* hello only */
+    bool mesh;           /* the mesh commands are served: `caps` is ["ota","mesh"], else ["ota"]. The session sets it, not the identity layer */
 } sw_ident_t;
 
 /* rid < 0 means "no rid". Otherwise it is appended as "rid":N. */

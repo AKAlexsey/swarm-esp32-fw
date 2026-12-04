@@ -55,6 +55,12 @@ start_sim 120000 --id DRONE_1; run "smoke_v2: OTA begin/abort/timeout pause the 
 start_sim 120000 --id DRONE_1; run "ota_send then smoke + smoke_v2 on the same device (mesh resumes after a full OTA reboot)" \
     bash -c "$PY tools/ota_send.py --port $PORT --image $TMP/image.bin --baud 921600 --chunk 4096 && $PY tools/smoke.py --port $PORT --reset none && $PY tools/smoke_v2.py --port $PORT --reset none --sim-peers2"
 
+# ---- the radio bring-up failed (contract 3, 11): caps ["ota"] in hello and info, mesh commands answer busy, v1 and OTA unaffected
+start_sim 60000 --no-mesh; run "smoke: a firmware without mesh (caps [ota]) passes the v1 checks" $PY tools/smoke.py --port "$PORT" --reset none --reboot-hello
+start_sim 60000 --no-mesh; run "smoke_v2 --no-mesh: caps [ota], every mesh command busy, no mesh event" \
+    $PY tools/smoke_v2.py --port "$PORT" --reset none --expect-empty-id --no-mesh
+start_sim 60000 --id DRONE_1 --no-mesh; run "ota_send with no mesh (v1 OTA unaffected)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --baud 460800 --chunk 1024
+
 # ---- the Pi-side tool, unmodified, against the same device with the mesh talking (read-only use of the Pi repo)
 PIAPP=${PIAPP:-/home/akalexsey/AI_Projects/Swarm_Intelligence/app}
 if [ -f "$PIAPP/swarm/esp32/cli.py" ]; then

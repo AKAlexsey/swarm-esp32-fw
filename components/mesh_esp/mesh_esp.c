@@ -44,6 +44,7 @@ static sw_mesh_t           s_mesh;            /* owned by the mesh task once it 
 static mesh_esp_hooks_t    s_hooks;
 static sw_mesh_cfg_t       s_cfg;             /* mesh task only (after start) */
 static volatile bool       s_running;
+static volatile bool       s_start_done;      /* mesh_esp_start() has returned (either way) */
 
 static StaticQueue_t       s_rxq_buf, s_cmdq_buf;
 static uint8_t             s_rxq_mem[MESH_ESP_RX_Q_DEPTH * sizeof(ev_item_t)];
@@ -443,7 +444,7 @@ void mesh_esp_config_default(mesh_esp_config_t *c)
     strcpy(c->country, MESH_ESP_COUNTRY_DEF);
 }
 
-esp_err_t mesh_esp_start(const mesh_esp_config_t *c, const char *id)
+static esp_err_t mesh_esp_start_impl(const mesh_esp_config_t *c, const char *id)
 {
     if (s_running || s_task != NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -484,6 +485,18 @@ esp_err_t mesh_esp_start(const mesh_esp_config_t *c, const char *id)
     s_st.start_ms = now_ms();
     s_running = true;
     return ESP_OK;
+}
+
+esp_err_t mesh_esp_start(const mesh_esp_config_t *c, const char *id)
+{
+    esp_err_t e = mesh_esp_start_impl(c, id);
+    s_start_done = true;                       /* after s_running was set (or the failure was torn down): the answer is final */
+    return e;
+}
+
+bool mesh_esp_start_done(void)
+{
+    return s_start_done;
 }
 
 bool mesh_esp_running(void)

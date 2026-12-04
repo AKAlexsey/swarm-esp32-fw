@@ -13,6 +13,8 @@ ID cannot be restored by the protocol. Other IDs and configuration are restored.
 --sim-ctl FIFO (hostsim only) drives the simulated peers: a silent peer becomes `lost` and stays listed, comes back as
 `joined`, a lost ACK gives tx_fail, a duplicate id is reported once, and hostile message and state payloads (a second
 line, invalid JSON, a raw line break) never reach the line stream.
+--no-mesh checks a firmware whose radio bring-up failed (hostsim --no-mesh, or a board with the radio broken): hello and info say
+caps ["ota"], every mesh command answers `busy`, the v1 commands still work; no mesh traffic is expected.
 Simulator checks are plumbing evidence, never two-board radio acceptance.
 Exit 0 means every requested check passed; no default serial port is provided.
 """
@@ -201,6 +203,7 @@ class Suite:
         self.checks = self.failures = 0
         self.original_id = None
         self.original_config = None
+        self.no_mesh = bool(getattr(args, "no_mesh", False))
 
     def check(self, ok, what, detail=None):
         self.checks += 1
@@ -270,6 +273,7 @@ class Suite:
         self.reply({"cmd": "ping"}, "pong")
         if self.args.expect_empty_id:
             self.check(self.original_id == "", "fresh board has empty id", self.original_id)
+        if self.args.expect_empty_id and not self.no_mesh:
             self.error({"cmd": "send", "to": "*", "data": {}}, field="id")
             self.error({"cmd": "set_state", "data": {}}, field="id")
             # contract 8.3: without an id the mesh sends nothing (no announce, in particular): no frame ever reached the radio
@@ -283,7 +287,8 @@ class Suite:
 
     def ident_fields(self, obj):
         self.check(type(obj.get("proto")) is int and obj.get("proto") == 2, "proto == 2", obj.get("proto"))
-        self.check(obj.get("caps") == ["ota", "mesh"], "caps == [ota, mesh]", obj.get("caps"))
+        want = ["ota"] if self.no_mesh else ["ota", "mesh"]
+        self.check(obj.get("caps") == want, "caps == %s" % json.dumps(want, separators=(",", ":")), obj.get("caps"))
         self.check(isinstance(obj.get("id"), str) and (obj["id"] == "" or ID.fullmatch(obj["id"]) is not None), "valid id")
         self.check(isinstance(obj.get("mac"), str) and MAC.fullmatch(obj["mac"]) is not None, "valid MAC")
         self.check(isinstance(obj.get("fw"), str) and 1 <= len(obj["fw"]) <= 32, "valid fw version")
@@ -291,6 +296,15 @@ class Suite:
                    re.fullmatch("[0-9a-f]{64}", obj["sha256"]) is not None), "valid image hash")
         self.check(obj.get("partition") in ("ota_0", "ota_1") and type(obj.get("ota_pending")) is bool,
                    "valid OTA identity")
+
+    def no_mesh_commands(self):
+        """The radio did not come up: contract 3/11, the Pi treats this firmware as degraded, and the mesh commands say `busy`."""
+        for obj in ({"cmd": "mesh_config"}, {"cmd": "peers"}, {"cmd": "status"}, {"cmd": "send", "to": "*", "data": {}},
+                    {"cmd": "set_state", "data": {}}):
+            self.error(obj, reason="busy")
+        self.link.collect(0.5)
+        self.check(not any(m.obj.get("evt") in MESH_EVENTS for m in self.link.stream.messages),
+                   "no mesh event without a mesh", [m.obj for m in self.link.stream.messages if m.obj.get("evt") in MESH_EVENTS][:3])
 
     def configuration(self):
         baseline = self.reply({"cmd": "mesh_config"}, "mesh_config")
@@ -540,18 +554,24 @@ class Suite:
         try:
             self.identity()
             initial_hellos = sum(m.obj.get("evt") == "hello" for m in self.link.stream.messages)
-            self.configuration()
-            self.data_commands()
-            self.state()
-            self.periodic()
-            if self.args.sim_peers2:
-                self.simulated_peers()
-                if getattr(self.args, "sim_ctl", None):
-                    self.simulated_events()
-            if self.args.ota_pause:
-                self.ota_pause()
+            if self.no_mesh:
+                self.no_mesh_commands()
+            else:
+                self.configuration()
+                self.data_commands()
+                self.state()
+                self.periodic()
+                if self.args.sim_peers2:
+                    self.simulated_peers()
+                    if getattr(self.args, "sim_ctl", None):
+                        self.simulated_events()
+                if self.args.ota_pause:
+                    self.ota_pause()
         finally:
             self.cleanup()
+        return self.finish(initial_hellos)
+
+    def finish(self, initial_hellos):
         self.link.collect(0.1)
         self.link.finish()
         self.check(sum(m.obj.get("evt") == "hello" for m in self.link.stream.messages) == initial_hellos,
@@ -569,6 +589,7 @@ def arguments(argv=None):
     parser.add_argument("--expect-empty-id", action="store_true", help="requires freshly erased NVS; sets SMOKE_V2")
     parser.add_argument("--ota-pause", action="store_true", help="begin/abort/timeout OTA; may erase inactive slot")
     parser.add_argument("--sim-peers2", action="store_true", help="require hostsim's two simulated peers")
+    parser.add_argument("--no-mesh", action="store_true", help="the firmware's radio is down: caps [ota], mesh commands answer busy")
     parser.add_argument("--sim-ctl", metavar="FIFO", help="hostsim control FIFO: silent peer, lost ACK, duplicate id, hostile payloads")
     return parser.parse_args(argv)
 

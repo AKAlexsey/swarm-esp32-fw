@@ -156,10 +156,11 @@ def first(msgs, evt):
 
 
 def check_ident(s, o, kind):
-    # contract 3: proto 1 = the v1 firmware (no caps, meaning ["ota"]); proto 2 = the mesh firmware, caps lists "ota" and "mesh"
+    # contract 3: proto 1 = the v1 firmware (no caps, meaning ["ota"]); proto 2 = the mesh firmware, caps lists "ota" and, only when
+    # the radio really came up, "mesh" (["ota"] alone = a proto 2 image whose radio bring-up failed; the Pi reports it degraded)
     caps = o.get("caps")
-    s.check(o.get("proto") == 1 and caps is None or o.get("proto") == 2 and caps == ["ota", "mesh"],
-            "%s.proto/caps is v1 (1, no caps) or v2 (2, [ota, mesh])" % kind, (o.get("proto"), caps))
+    s.check(o.get("proto") == 1 and caps is None or o.get("proto") == 2 and caps in (["ota", "mesh"], ["ota"]),
+            "%s.proto/caps is v1 (1, no caps) or v2 (2, [ota, mesh] or [ota])" % kind, (o.get("proto"), caps))
     fw = o.get("fw")
     s.check(isinstance(fw, str) and 1 <= len(fw) <= 31, "%s.fw is a string <= 31 chars" % kind, fw)
     sha = o.get("sha256")

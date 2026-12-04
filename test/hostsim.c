@@ -10,6 +10,8 @@
  *   --release-slave  do not keep a slave open (esp32ctl refuses a port that another process holds open); output is lost while
  *                  no client is connected
  *   --ctl FIFO     read test controls from this FIFO (one command per line, see ctl_line()); --no-peers: an empty air
+ *   --no-mesh      the radio bring-up failed: hello/info say caps ["ota"], every mesh command answers `busy`, nothing is
+ *                  ticked, sent or written by the mesh (the v1 firmware running on)
  *
  * UART v2: the session runs the REAL adapter (components/link/sw_mesh_uart.c) on a real engine (components/mesh), on a
  * simulated air with two simulated peers, SIM1 and SIM2 (real engines too). Everything runs in this one thread; the lines the
@@ -174,6 +176,7 @@ static peer_t          PEER[2];
 static flight_t        AIR[AIR_MAX];
 static int             nair;
 static bool            peers_enabled = true, noack;
+static bool            mesh_up = true;        /* false: --no-mesh */
 static uint8_t         chan_dut = 1;               /* the device's radio channel; the simulated peers stay on channel 1 */
 static int             power_dbm = 7;              /* read-back of the device's TX power */
 static uint64_t        tx_busy_until_ns;
@@ -288,9 +291,10 @@ static bool u_configure(void *c, const sw_mesh_cfg_t *cfg) { (void)c; chan_dut =
 static int u_power(void *c) { (void)c; return power_dbm; }
 static const sw_mesh_uart_hal_t U_HAL = {NULL, NULL, u_configure, u_power, NULL};
 
-static bool l_cmd(void *c, const sw_cmd_t *cmd) { (void)c; return sw_mesh_uart_submit(&MU, cmd); }
+static bool l_cmd(void *c, const sw_cmd_t *cmd) { (void)c; return mesh_up && sw_mesh_uart_submit(&MU, cmd); }
 static void l_pause(void *c, bool p) { (void)c; sw_mesh_uart_pause(&MU, p); }
-static const sw_mesh_link_t LINK = {l_cmd, l_pause};
+static bool l_up(void *c) { (void)c; return mesh_up; }
+static const sw_mesh_link_t LINK = {l_cmd, l_pause, l_up};
 
 static int from_hex(const char *h, uint8_t *out, size_t cap)
 {
@@ -421,6 +425,7 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--rom-banner") == 0) G.rom_banner = true;
         if (strcmp(argv[i], "--stray") == 0 && i + 1 < argc) G.stray = argv[i + 1];
         if (strcmp(argv[i], "--no-peers") == 0) peers_enabled = false;
+        if (strcmp(argv[i], "--no-mesh") == 0) mesh_up = false;
         if (strcmp(argv[i], "--release-slave") == 0) release_slave = true;
         if (strcmp(argv[i], "--id") == 0 && i + 1 < argc) snprintf(G.id, sizeof G.id, "%s", argv[i + 1]);   /* an id stored in NVS */
         if (strcmp(argv[i], "--ctl") == 0 && i + 1 < argc) {
@@ -461,9 +466,11 @@ int main(int argc, char **argv)
         }
         sw_session_tick(&S);
         ctl_poll();
-        air_step();
-        sw_mesh_uart_cycle(&MU);
-        mesh_out();
+        if (mesh_up) {
+            air_step();
+            sw_mesh_uart_cycle(&MU);
+            mesh_out();
+        }
         if (G.stray && G.boots == 1 && now_ms(NULL) > G.stray_next_ms) {
             G.stray_next_ms = now_ms(NULL) + 250;
             h_tx(NULL, (const uint8_t *)G.stray, strlen(G.stray));
