@@ -13,6 +13,9 @@ int main(int argc, char **argv)
             fuzz_iterations = atol(argv[2]);
         }
         RUN(test_mesh_fuzz);
+#ifndef MESH_ONLY
+        RUN(test_uart_v2_fuzz);
+#endif
         printf("\n%d checks, %d failures\n", t_checks, t_failures);
         return t_failures ? 1 : 0;
     }

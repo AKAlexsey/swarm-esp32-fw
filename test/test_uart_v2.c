@@ -1,5 +1,6 @@
 /* UART protocol v2 (contract section 8): command parsing, line writers, the UART/mesh adapter, the queue policy, the OTA
  * pause and the worst-case line sizes. The adapter runs on a real sw_mesh_t engine behind a fake radio; time is virtual. */
+#define _GNU_SOURCE
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1110,6 +1111,222 @@ static void worst_case_sizes(void)
     printf("  WORST peers table needs %d lines (reserved: %d)\n", lines, SW_UART_PEERS_LINES);
 }
 
+
+/* ------------------------------------------------------------------ 9. fuzz: commands, air frames and a slow reader together */
+
+extern long fuzz_iterations;
+static uint32_t frng = 0x9E3779B9u;
+static uint32_t fr(void)
+{
+    frng ^= frng << 13; frng ^= frng >> 17; frng ^= frng << 5;
+    return frng;
+}
+static uint32_t frn(uint32_t n) { return fr() % n; }
+
+/* a random JSON object of at most max bytes (valid, never containing the marker PWN) */
+static size_t gen_obj(char *b, size_t max)
+{
+    static const char *const KEYS[] = {"a", "b", "alt", "v", "x_y", "\\u00e4"};
+    size_t n = 0;
+    b[n++] = '{';
+    unsigned members = frn(5);
+    for (unsigned i = 0; i < members; i++) {
+        char m[120];
+        int k = snprintf(m, sizeof m, "%s\"%s\":", i ? "," : "", KEYS[frn(6)]);
+        switch (frn(7)) {
+        case 0: k += snprintf(m + k, sizeof m - (size_t)k, "%d", (int)fr()); break;
+        case 1: k += snprintf(m + k, sizeof m - (size_t)k, "-%u.%ue%d", frn(99), frn(99), (int)frn(20)); break;
+        case 2: k += snprintf(m + k, sizeof m - (size_t)k, "true"); break;
+        case 3: k += snprintf(m + k, sizeof m - (size_t)k, "null"); break;
+        case 4: k += snprintf(m + k, sizeof m - (size_t)k, "[1,\"two\",{\"z\":[]}]"); break;
+        case 5: k += snprintf(m + k, sizeof m - (size_t)k, "{\"n\":{\"m\":%u}}", frn(1000)); break;
+        default: { unsigned w = frn(60); k += snprintf(m + k, sizeof m - (size_t)k, "\"%.*s\\\"\\\\\"", (int)w, "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss"); }
+        }
+        if (n + (size_t)k + 1 > max) break;
+        memcpy(b + n, m, (size_t)k);
+        n += (size_t)k;
+    }
+    b[n++] = '}';
+    b[n] = 0;
+    return n;
+}
+
+static const char *const HOSTILE[] = {
+    "{\"a\":1}\n{\"evt\":\"PWN\"}", "{\"a\":1}\r\n{\"evt\":\"PWN\"}", "{\"a\":1}{\"evt\":\"PWN\"}", "\"PWN\"", "[\"PWN\"]", "{\"PWN\":",
+    "{\"a\":\"PWN\n\"}", "{\"a\":\"\xff\xfe PWN\"}", "{\"a\":NaN,\"b\":\"PWN\"}", "{\"a\":1},\"evt\":\"PWN\"}", "{\"a\":\"\\ud800PWN\"}",
+    "{\"a\":\"\\u0000PWN\"}", "PWN", "", "{}}PWN", "{\"a\":1}\0{\"evt\":\"PWN\"}", "{\"a\":01}PWN"};
+
+/* every line the Pi could see must be one JSON object of at most 512 bytes, with no line break inside, and not an injected one */
+static unsigned long fz_lines, fz_bad;
+static void fz_check(const char *l, size_t n)
+{
+    fz_lines++;
+    /* one object per line (no second line, no early close) whose evt is one of ours, and no top-level member of the attacker's.
+     * (PWN may appear inside a valid data object: a bit flip can turn a hostile payload into a harmless valid one.) */
+    bool ok = line_ok(l, n);
+    if (ok) {
+        static const char *const EVTS[] = {"rx", "peer_state", "peer", "status", "sent", "mesh_config", "peers", "error", "pong", "info",
+                                           "id", "rebooting", "hello", "ota_ready", "ota_aborted", "ota_error", "ota_confirmed", "ota_ok"};
+        const sw_mj_field_t *e = sw_mj_find(&DOC, "evt");
+        ok = e != NULL && e->type == SW_MJ_STR && sw_mj_find(&DOC, "PWN") == NULL;
+        bool known = false;
+        for (unsigned i = 0; ok && i < sizeof EVTS / sizeof EVTS[0]; i++) known |= strcmp(e->s, EVTS[i]) == 0;
+        ok = ok && known;
+    }
+    if (!ok) { fz_bad++; if (fz_bad < 5) printf("  BAD LINE (%zu): %.120s\n", n, l); }
+    CHECK(ok);
+}
+static void fz_check_session(void)
+{
+    size_t pos = 0;
+    while (pos < F.n) {
+        char *nl = memchr(F.tx + pos, '\n', F.n - pos);
+        if (!nl) { CHECK(false); break; }
+        fz_check(F.tx + pos, (size_t)(nl - (F.tx + pos)) + 1);
+        pos = (size_t)(nl - F.tx) + 1;
+    }
+    F.n = 0;
+    F.tx[0] = 0;
+}
+
+static void fz_command(void)
+{
+    char l[700], d[300];
+    static const char *const CH[] = {"mesh_config", "send", "set_state", "peers", "status", "info", "ping", "bogus", "set_id"};
+    const char *c = CH[frn(9)];
+    size_t n;
+    unsigned kind = frn(10);
+    char to[24];
+    switch (frn(6)) { case 0: strcpy(to, "*"); break; case 1: strcpy(to, "SIM_1"); break; case 2: strcpy(to, "P0"); break;
+                      case 3: strcpy(to, "lower"); break; default: strcpy(to, "P1"); }
+    if (kind == 0) { gen_obj(d, frn(2) ? 180 : 250); }
+    else if (kind == 1) { memset(d, 'q', 170); memcpy(d, "{\"v\":\"", 6); d[170 + frn(14)] = 0; strcat(d, "\"}"); }
+    else gen_obj(d, 170);
+    int k = snprintf(l, sizeof l, "{\"cmd\":\"%s\"", c);
+    if (frn(3)) k += snprintf(l + k, sizeof l - (size_t)k, ",\"rid\":%d", frn(5) ? (int)frn(100000) : -1);
+    if (frn(2)) k += snprintf(l + k, sizeof l - (size_t)k, ",\"to\":\"%s\"", to);
+    if (frn(4)) k += snprintf(l + k, sizeof l - (size_t)k, ",\"data\":%s", frn(8) ? d : "[1]");
+    if (!strcmp(c, "mesh_config")) {
+        static const char *const F6[] = {"channel", "tx_power_dbm", "state_hz", "state_max_age_ms", "peer_timeout_ms", "announce_ms"};
+        static const int LO[] = {1, 2, 1, 100, 1000, 200}, HI[] = {13, 20, 10, 5000, 10000, 5000};
+        for (unsigned i = 0; i < 6; i++) if (frn(3) == 0) {
+            int v = frn(6) == 0 ? (int)fr() : LO[i] + (int)frn((uint32_t)(HI[i] - LO[i] + 1));
+            k += snprintf(l + k, sizeof l - (size_t)k, ",\"%s\":%d", F6[i], v);
+        }
+    }
+    if (!strcmp(c, "set_id") && frn(2)) k += snprintf(l + k, sizeof l - (size_t)k, ",\"id\":\"D%u\"", frn(100));
+    l[k++] = '}'; l[k] = 0;
+    n = (size_t)k;
+    if (frn(6) == 0) {                                              /* mutate: flip bytes, truncate, or extend */
+        unsigned m = 1 + frn(3);
+        for (unsigned i = 0; i < m; i++) l[frn((uint32_t)n)] ^= (char)(1u << frn(8));
+        if (frn(3) == 0) n = frn((uint32_t)n + 1);
+        if (frn(5) == 0 && n + 4 < sizeof l) { memcpy(l + n, "\r\n{}", 4); n += 4; }
+    }
+    for (size_t i = 0; i < n; i++) if (l[i] == '\n') l[i] = ' ';    /* one command per line: a line break would end it */
+    sw_session_feed(&S, (const uint8_t *)l, n);
+    sw_session_feed(&S, (const uint8_t *)"\n", 1);
+}
+
+static void fz_air(void)
+{
+    static const uint8_t M[5][SW_MAC_LEN] = {{2,0,0,0,0,0x11},{2,0,0,0,0,0x12},{2,0,0,0,0,0x13},{2,0,0,0,0,0x14},{2,0,0,0,0,0x15}};
+    static const char *const ID[] = {"P0", "P1", "P2", "P3", "P4", "DRONE_1", "lower_case"};
+    unsigned m = frn(5);
+    char pl[SW_AIR_PAYLOAD_MAX + 1];
+    size_t len;
+    unsigned k = frn(10);
+    if (k < 5) len = gen_obj(pl, frn(3) ? 170 : SW_AIR_DATA_MAX);
+    else if (k < 8) { const char *h = HOSTILE[frn(sizeof HOSTILE / sizeof HOSTILE[0])]; len = frn(4) ? strlen(h) : frn((uint32_t)strlen(h) + 1); memcpy(pl, h, len); }
+    else { len = frn(SW_AIR_PAYLOAD_MAX + 1); for (size_t i = 0; i < len; i++) pl[i] = (char)fr(); }
+    uint8_t type = frn(3) == 0 ? SW_AIR_ANNOUNCE : frn(2) ? SW_AIR_STATE : SW_AIR_MSG;
+    if (type == SW_AIR_STATE && len > SW_AIR_STATE_MAX) len = SW_AIR_STATE_MAX;
+    if (type == SW_AIR_ANNOUNCE) len = 0;
+    sw_air_frame_t f;
+    uint8_t b[SW_AIR_FRAME_MAX + 8];
+    memset(&f, 0, sizeof f);
+    f.type = type; f.flags = type == SW_AIR_MSG && frn(2) ? SW_AIR_F_UNICAST : 0; f.seq = (uint16_t)(frn(4) ? 0 : fr());
+    f.age_ms = (uint16_t)frn(300);
+    strcpy(f.id, ID[frn(7) == 0 ? frn(7) : m]);
+    f.data = (const uint8_t *)pl; f.len = len;
+    int r = sw_air_encode(b, SW_AIR_FRAME_MAX, SW, &f);
+    if (r <= 0) return;
+    size_t n = (size_t)r;
+    if (frn(12) == 0) b[frn((uint32_t)n)] ^= (uint8_t)(1u << frn(8));          /* a corrupted frame */
+    if (frn(15) == 0) n = frn((uint32_t)n + 1);
+    sw_mesh_uart_radio_rx(&G.u, M[m], (int8_t)(-30 - (int)frn(60)), b, n);
+}
+
+static void test_uart_fuzz(void)
+{
+    long iters = fuzz_iterations / 5;
+    setup("DRONE_1");
+    memset(&F, 0, sizeof F);
+    sw_session_init(&S, &SHAL, NULL);
+    sw_session_set_mesh(&S, &LINK, NULL);
+    G.auto_ack = false;
+    char ob[220];
+    snprintf(ob, sizeof ob, "{\"cmd\":\"ota_begin\",\"size\":5000,\"sha256\":\"%0*d\",\"baud\":115200,\"chunk\":256}", 64, 0);
+    unsigned long ota_runs = 0, max_events = 0, max_replies = 0;
+    unsigned max_states = 0;
+    fz_lines = fz_bad = 0;
+    for (long it = 0; it < iters; it++) {
+        bool stall = (it / 400) % 6 == 5;                              /* every sixth stretch the reader is stuck and the radio is busy */
+        unsigned burst = stall ? 4 + frn(8) : 1 + frn(4);
+        for (unsigned i = 0; i < burst; i++) { if (frn(3) == 0) fz_command(); else fz_air(); }
+        if (frn(900) == 0) {                                          /* an OTA starts, runs for a while and is aborted */
+            sw_session_feed(&S, (const uint8_t *)ob, strlen(ob)); sw_session_feed(&S, (const uint8_t *)"\n", 1);
+            ota_runs++;
+        }
+        if (frn(300) == 0 && sw_session_ota_active(&S)) {
+            sw_session_feed(&S, (const uint8_t *)"{\"cmd\":\"ota_abort\"}\n", 20);
+        }
+        G.now += frn(40);
+        sw_mesh_uart_cycle(&G.u);
+        if (frn(3) != 0) {                                             /* radio statuses: mostly in order, sometimes failing, sometimes late */
+            while (G.acked < G.radio_n && frn(5) != 0) { G.ack_ok = frn(8) != 0; sw_mesh_on_send_status(&G.m, G.dst[G.acked], G.ack_ok); G.acked++; }
+        }
+        if (G.radio_n > 200) { G.radio_n = G.acked = 0; }
+        fz_check_session();
+        /* a reader that is sometimes much slower than the writer */
+        unsigned take = stall ? 0 : frn(8) == 0 ? 40 : frn(3);
+        char l[520];
+        for (unsigned i = 0; i < take; i++) {
+            int n = sw_mesh_uart_poll(&G.u, l, 512);
+            if (n <= 0) break;
+            fz_check(l, (size_t)n);
+        }
+        if (G.u.eix.n > max_events) max_events = G.u.eix.n;
+        if (G.u.rix.n > max_replies) max_replies = G.u.rix.n;
+        if (G.u.states > max_states) max_states = G.u.states;
+        CHECK(G.u.eix.n <= SW_UART_EVT_DEPTH && G.u.rix.n <= SW_UART_REPLY_DEPTH && G.u.sends <= SW_UART_SENDS_MAX);
+        CHECK(G.u.states <= SW_UART_EVT_DROP_AT);
+    }
+    /* finish the OTA, empty everything */
+    if (sw_session_ota_active(&S)) sw_session_feed(&S, (const uint8_t *)"{\"cmd\":\"ota_abort\"}\n", 20);
+    for (int i = 0; i < 100; i++) { G.now += 50; sw_mesh_uart_cycle(&G.u); ack_all(); }
+    char l[520];
+    int n;
+    while ((n = sw_mesh_uart_poll(&G.u, l, 512)) > 0) fz_check(l, (size_t)n);
+    fz_check_session();
+    CHECK_INT(fz_bad, 0);
+    CHECK_INT(G.u.st.lost_reliable, 0);
+    CHECK_INT(G.u.st.fmt_failed, 0);
+    CHECK_INT(G.max_depth, 1);
+    CHECK_INT(G.locks, G.unlocks);
+    CHECK(G.u.st.invalid_air > 0 && G.u.st.state_dropped + G.u.st.frames_refused > 0);   /* the fuzzer does reach the hard paths */
+    printf("  uart fuzz: %ld iterations, %lu lines checked, %lu OTA pauses, queue peaks: events %lu/%d, replies %lu/%d, states %u/%d;\n"
+           "             dropped: %u states, %u frames refused, %u hostile/invalid payloads, %u paused rx, %u commands rejected\n",
+           iters, fz_lines, ota_runs, max_events, SW_UART_EVT_DEPTH, max_replies, SW_UART_REPLY_DEPTH, max_states,
+           SW_UART_EVT_DROP_AT, G.u.st.state_dropped, G.u.st.frames_refused, G.u.st.invalid_air, G.u.st.paused_rx,
+           G.u.st.cmd_rejected);
+}
+
+void test_uart_v2_fuzz(void)
+{
+    test_uart_fuzz();
+}
+
 /* ------------------------------------------------------------------ driver */
 
 void test_uart_v2(void)
@@ -1127,4 +1344,5 @@ void test_uart_v2(void)
     ota_pause();
     peers_lines();
     worst_case_sizes();
+    test_uart_fuzz();
 }

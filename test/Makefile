@@ -65,3 +65,14 @@ coverage:
 	    test_mesh_fuzz.c -o build_cov/run_cov
 	cd build_cov && ./run_cov | tail -3
 	gcov -b -o build_cov build_cov/run_cov-sw_*.gcda | grep -A4 "File '.*components/mesh/sw_"; mv -f sw_*.gcov build_cov/ 2>/dev/null; true
+
+# Line and branch coverage of components/link/ (and the mesh) by ALL the host tests, including the UART v2 ones. No sanitizers.
+.PHONY: coverage-link
+coverage-link:
+	rm -rf build_cov_link && mkdir build_cov_link
+	$(CC) -std=c11 -O0 -g --coverage -Wall -Wextra -Werror -Wno-sign-compare -I$(SRC)/include -I$(MESHDIR)/include -I. -Istubs \
+	    -I$(OTA)/include -I$(IDENT)/include $(wildcard $(SRC)/*.c) $(wildcard $(MESHDIR)/*.c) $(OTA)/ota_backend.c sha256.c mesh_sim.c \
+	    test_main.c test_core.c test_session.c test_uart_v2.c test_ota_backend.c test_mesh_air.c test_mesh_peers.c test_mesh_engine.c \
+	    test_mesh_sim.c test_mesh_fuzz.c -o build_cov_link/run_cov
+	cd build_cov_link && ./run_cov | tail -2
+	cd build_cov_link && gcov -b run_cov-sw_*.gcda | grep -A4 "File '.*components/link/sw_"
