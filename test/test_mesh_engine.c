@@ -1270,7 +1270,7 @@ static void test_sent_results(void)
     CHECK_INT(f.sent_results, 4);
     CHECK_INT(m.cnt.tx_status_nomatch, 1);
 
-    /* Missing callback at exact100ms, wrapping local clock. Destination stays blocked until late callback arrives. */
+    /* Missing callback at exactly SW_CFG_SENT_TIMEOUT_MS, wrapping local clock. Destination stays blocked until late callback arrives. */
     fk_start(&f, &m, &c);
     sw_mesh_set_id(&m, "SELF");
     n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "A", 0, NULL, 0);
@@ -1282,7 +1282,7 @@ static void test_sent_results(void)
     f.now += 20;
     CHECK_INT(sw_mesh_send(&m, PEER_A, data, 2, NULL), SW_MESH_E_QUEUE_FULL);
     CHECK_INT(f.sent_results, 0);
-    f.now += 79;
+    f.now += SW_CFG_SENT_TIMEOUT_MS - 20 - 1;
     sw_mesh_tick(&m);
     CHECK_INT(f.sent_results, 0);
     f.now++;

@@ -60,7 +60,7 @@ typedef struct {
      * one. A blocked destination returns SW_MESH_E_QUEUE_FULL until that frame's callback (even after timeout).
      * The result of a message sent through the API (sw_mesh_send / sw_mesh_broadcast that returned SW_MESH_OK), once per
      * message, contract 8.1 `sent`: ok + unicast = the MAC-level ACK, ok + broadcast = transmitted. A failed status
-     * and no status within SW_CFG_SENT_TIMEOUT_MS (100 ms) are both reason SW_SENT_TX_FAIL. Never called for the engine's
+     * and no status within SW_CFG_SENT_TIMEOUT_MS are both reason SW_SENT_TX_FAIL. Never called for the engine's
      * own frames (announce, state), and not for calls that fail at once (those return an error code). seq: the value
      * sw_mesh_send / sw_mesh_broadcast gave back. */
     void (*on_sent)(void *ctx, uint16_t seq, bool unicast, bool ok, sw_sent_reason_t reason);
@@ -177,7 +177,7 @@ sw_mesh_err_t sw_mesh_set_state(sw_mesh_t *m, const uint8_t *blob, size_t len);
 bool sw_mesh_state_fresh(const sw_mesh_t *m);          /* a state exists and is not older than state_max_age_ms */
 
 /* Unicast to an ACTIVE peer. seq_out (may be NULL) gets the unicast counter value the frame carries, only on
- * SW_MESH_OK; then exactly one on_sent follows (the MAC ACK result), within SW_CFG_SENT_TIMEOUT_MS + one tick. Any other
+ * SW_MESH_OK; then exactly one on_sent follows (the MAC ACK result), within SW_CFG_SENT_BOUND_MS of the command (SW_CFG_SENT_TIMEOUT_MS + two tick periods, see sw_mesh_cfg.h). Any other
  * return value is final: nothing was sent, no seq was used, no on_sent. */
 sw_mesh_err_t sw_mesh_send(sw_mesh_t *m, const uint8_t dst[SW_MAC_LEN], const uint8_t *payload, size_t len, uint16_t *seq_out);
 /* Broadcast message (part of the broadcast stream). Same result rules as sw_mesh_send (on_sent: transmitted or not). */

@@ -50,7 +50,18 @@ extern "C" {
 #define SW_CFG_TB_SHIFT_DEF         2
 /* send results (sw_mesh_sink_t.on_sent) */
 #define SW_CFG_PENDING_MAX          24         /* frames handed to the radio whose send status is still awaited */
-#define SW_CFG_SENT_TIMEOUT_MS      100        /* contract 8.1: no radio status after this long -> reported as tx_fail */
+/* The `sent` budget, ALL in one place (contract 6: `sent` <= 100 ms after `send`; unicast: after the MAC ACK or its failure).
+ * The engine is driven by one task that wakes at least every SW_CFG_TICK_MS (mesh_esp: MESH_ESP_LOOP_MS) and does, per
+ * wake: radio frames, then commands, then tick(). Worst case from the moment the command is in the ring until `sent` is
+ * emitted for a status that never comes:
+ *     wait for the next wake that runs the command      <= 1 tick period
+ *   + SW_CFG_SENT_TIMEOUT_MS                            (the engine's own deadline, measured from that wake)
+ *   + wait for the first tick at or after the deadline  <= 1 tick period
+ * so the deadline is the bound minus two tick periods. A status that DOES arrive is reported at once (no tick needed). */
+#define SW_CFG_TICK_MS              10         /* the engine's tick period (upper bound); the glue's loop must not be slower */
+#define SW_CFG_SENT_BOUND_MS        100        /* contract 6: `send` -> `sent` */
+#define SW_CFG_SENT_TIMEOUT_MS      (SW_CFG_SENT_BOUND_MS - 2 * SW_CFG_TICK_MS)   /* 80: no radio status after this long -> tx_fail */
+_Static_assert(SW_CFG_SENT_TIMEOUT_MS > 2 * SW_CFG_TICK_MS, "the send-status deadline must leave room for a real MAC ACK");
 #define SW_CFG_DUP_TRACK            8          /* (MAC, id) duplicate reports remembered, oldest forgotten first */
 
 typedef struct {

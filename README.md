@@ -199,7 +199,8 @@ one frame per due item and re-anchors the schedule, with no catch-up burst):
   resolve a FIFO per destination. Each destination allows only **one in-flight frame**; further API calls return
   `E_QUEUE_FULL` without transmitting. Internal ANNOUNCE/STATE collisions retry at the next tick, preserving their
   cadence (10 ms ticks recommended). API messages alone emit `on_sent`: unicast success means MAC ACK; broadcast success
-  means transmitted. A failed status or 100 ms without a status produces `tx_fail` (at the next tick);
+  means transmitted. A failed status is reported at once; no status within `SW_CFG_SENT_TIMEOUT_MS` = 80 ms produces `tx_fail` at the next tick
+  (see "The `sent` budget" below);
 * **missing callback recovery is fail closed:** all outstanding frames to an ambiguous destination fail once, and their
   markers remain until all callbacks arrive. New traffic to that destination returns `E_QUEUE_FULL`; other destinations
   continue. A permanently missing callback needs an engine/radio reset. Markers never expire into a newer message's ACK;
@@ -304,6 +305,18 @@ that is at most 31 lines/s, so the queue sits near empty; it holds 0.8 s of the 
 * Direct replies keep their v1 timing: v1 replies are written by the session as soon as the command is parsed, mesh replies come
   before events, and the link task writes at most two lines (25 ms each at the longest) between two reads of the UART.
 
+### The `sent` budget (contract 6: `sent` <= 100 ms after `send`)
+
+All three numbers are in `components/mesh/include/sw_mesh_cfg.h`: `SW_CFG_TICK_MS` = 10 (the mesh task's tick period, which
+`MESH_ESP_LOOP_MS` is defined from), `SW_CFG_SENT_BOUND_MS` = 100 and `SW_CFG_SENT_TIMEOUT_MS` = bound - 2 x tick = **80**. A status
+that arrives is reported at once. When it never arrives (a lost ACK): the command waits for the next task cycle (<= 1 tick) that
+runs it, the engine's deadline runs from that cycle (80), and the first tick at or after the deadline reports it (ticks are at most
+10 ms apart on a 1 ms clock: a tick 1 ms short of the deadline is followed by one at most 10 ms later, so 9 ms past it). Worst case from the line reaching the adapter to the `sent` line being
+queued: 10 + 80 + 9 = **99 ms** (before F2a: 100-ms deadline, 119 ms worst; 110 ms when the wait for the command is not counted).
+`test_uart_v2.c` `adapter_sent_latency` proves it in simulated time: every arrival phase against an exact 10 ms cycle (90 ms worst),
+the adversarial cadence (exactly 99 ms), and 400 random arrivals and cycle gaps (never above 100, never below 80). The bound is the
+adapter-to-reply-queue part; the link task then writes the line (at most one 20 ms read wait plus 7 ms of UART time at 115200).
+
 ### Rules implemented
 
 * **`data` is opaque and forwarded as written.** Pi -> air: the raw bytes of the `data` object are taken from the line (at most 180
@@ -353,7 +366,7 @@ A formatter that does not fit returns -1 and is counted (`fmt_failed`): the fuzz
 ### Tests
 
 `test/test_uart_v2.c` (in `make test`): command parsing and every `bad_arg` field name, every writer's exact output, the adapter on a
-real engine behind a fake radio (join/lost/rx/state, `sent` with ACK, lost ACK, 100 ms timeout, `no_peer`, `too_big`,
+real engine behind a fake radio (join/lost/rx/state, `sent` with ACK, lost ACK, the 80 ms timeout and its 100 ms bound, `no_peer`, `too_big`,
 `queue_full`; `mesh_config` incl. the radio hook, refusal and cross-check; `status` every 5 s; empty id; `dup_id`; id change;
 hostile air payloads), the queue policy (a stuck reader), the OTA pause through the session (begin, 15 s of traffic, abort,
 timeout), `peers` with 0, 1, 5, 16 peers and mixes, the worst-case sizes, and a fuzz (`make fuzz`: random v2 commands and v1
@@ -393,8 +406,8 @@ the driver's 0.25 dBm units; F1b moves it to dBm and only that function changes)
 **Threading.** The ESP-NOW receive and send-status callbacks (Wi-Fi task) only copy into one static queue and return;
 a full queue drops and counts (`rx_q_drops`, `txs_q_drops`). One **mesh task** owns `sw_mesh_t`: it drains the queue,
 calls `on_radio_rx` / `on_send_status`, executes commands, runs `sw_mesh_tick` and the optional `on_cycle` hook, and wakes
-at least every `MESH_ESP_LOOP_MS` = 10 ms (tick is therefore at most 10 ms apart, plus scheduling; the measured worst
-gap is `loop_gap_ms_max`). Other tasks call `mesh_esp_set_id / _set_state / _send / _broadcast / _set_radio`: they put a
+at least every `MESH_ESP_LOOP_MS` = `SW_CFG_TICK_MS` = 10 ms (the wait is the time left of the period, so ticks are at most 10 ms apart
+plus the loop's own work; the measured worst gap is `loop_gap_ms_max`). Other tasks call `mesh_esp_set_id / _set_state / _send / _broadcast / _set_radio`: they put a
 command into a second static queue and return at once (true = queued). `set_id` may wait up to 50 ms for a free slot
 (losing it would desynchronise the id); the others never wait. The engine's verdict on a command (no such peer, ...) is
 counted (`cmd_failed`), not returned. `src/hal_esp.c` calls `mesh_esp_set_id` after `identity_set_id` succeeded: the only

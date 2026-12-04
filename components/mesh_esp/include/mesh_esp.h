@@ -35,7 +35,7 @@ extern "C" {
 /* ---- sizing (README "ESP32 glue" explains the numbers) ---- */
 #define MESH_ESP_RX_Q_DEPTH    16     /* receive + send-status events from the Wi-Fi task */
 #define MESH_ESP_CMD_Q_DEPTH   8      /* commands from other tasks */
-#define MESH_ESP_LOOP_MS       10     /* mesh task wake-up bound: tick() runs at least this often (spec: <= 50 ms) */
+#define MESH_ESP_LOOP_MS       SW_CFG_TICK_MS   /* mesh task wake-up bound: tick() runs at least this often; the `sent` deadline derives from it (sw_mesh_cfg.h) */
 #define MESH_ESP_TASK_PRIO     4      /* below the link task (5): the Pi link is never delayed by the mesh */
 #ifndef MESH_ESP_TASK_STACK
 #if SW_MESHTEST

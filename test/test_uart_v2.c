@@ -522,6 +522,98 @@ static void adapter_send(void)
     CHECK_INT(G.u.st.fmt_failed, 0);
 }
 
+/* Contract 6: `sent` <= 100 ms after `send`, also when the MAC status never comes (a lost ACK is not even reported by the radio).
+ * One trial: the command arrives `a` ms after a mesh-task cycle (the cycle that runs it is the next one), the cycles then follow
+ * at the given gaps (each <= SW_CFG_TICK_MS, the task's promise). Returns the ms from the arrival to the `sent` line. */
+static uint32_t lost_ack_latency(uint32_t a, const uint8_t *gaps, size_t ngaps, int rid)
+{
+    char cmd[96];
+    clear_lines();
+    if (G.radio_n > 200) {                                       /* the fake radio keeps 256 frames: start over (all are acked) */
+        ack_all();
+        G.radio_n = G.acked = 0;
+    }
+    snprintf(cmd, sizeof cmd, "{\"cmd\":\"send\",\"to\":\"DRONE_2\",\"data\":{\"m\":1},\"rid\":%d}", rid);
+    if (gaps[0] < a) a = gaps[0];
+    uint32_t base = G.now, t0 = base + a, t = base;
+    G.now = t0;
+    submit(cmd);
+    for (size_t i = 0; i < 40; i++) {
+        t += i < ngaps ? gaps[i] : SW_CFG_TICK_MS;
+        G.now = t;
+        sw_mesh_uart_cycle(&G.u);
+        drain();
+        if (count("sent") > 0) {
+            break;
+        }
+    }
+    CHECK_INT(count("sent"), 1);
+    CHECK(has_int(line(0, "sent"), "rid", rid) && has_str(line(0, "sent"), "reason", "tx_fail") && !fld(line(0, "sent"), "ok")->b);
+    uint32_t elapsed = G.now - t0;
+    G.ack_ok = true;
+    ack_all();                                                   /* the late status drains the marker and says nothing */
+    drain();
+    CHECK_INT(count("sent"), 1);
+    return elapsed;
+}
+
+static void adapter_sent_latency(void)
+{
+    setup("DRONE_1");
+    run(100);
+    announce(PA, "DRONE_2");
+    run(20);
+    G.auto_ack = false;                                          /* the radio never reports: a lost ACK */
+    ack_all();
+
+    /* the budget itself: the deadline plus two tick periods is the contract's bound */
+    CHECK_INT(SW_CFG_SENT_TIMEOUT_MS + 2 * SW_CFG_TICK_MS, SW_CFG_SENT_BOUND_MS);
+    CHECK_INT(SW_CFG_SENT_BOUND_MS, 100);
+
+    /* every arrival phase against an exact 10 ms cycle */
+    uint8_t exact[40];
+    memset(exact, SW_CFG_TICK_MS, sizeof exact);
+    uint32_t worst = 0, best = 0xFFFFFFFFu;
+    for (uint32_t a = 0; a <= SW_CFG_TICK_MS; a++) {
+        announce(PA, "DRONE_2");
+        uint32_t e = lost_ack_latency(a, exact, sizeof exact, 100 + (int)a);
+        worst = e > worst ? e : worst;
+        best = e < best ? e : best;
+    }
+    CHECK(worst <= SW_CFG_SENT_BOUND_MS);
+    CHECK(best >= SW_CFG_SENT_TIMEOUT_MS);
+
+    /* the adversarial cadence: the command waits a full period (arrives just after a cycle, which runs it one period later),
+     * then the cycles are as slow as the promise allows and one lands 1 ms short of the deadline, the next one period later:
+     * the deadline plus (period - 1) after the run, plus the wait before it = bound - 1 */
+    uint8_t adv[40];
+    memset(adv, SW_CFG_TICK_MS, sizeof adv);
+    adv[0] = SW_CFG_TICK_MS;                                     /* the run cycle */
+    unsigned k = 1;
+    for (uint32_t t = 0; t + SW_CFG_TICK_MS < SW_CFG_SENT_TIMEOUT_MS; t += SW_CFG_TICK_MS) k++;
+    adv[k] = SW_CFG_TICK_MS - 1;                                 /* realign: a tick at deadline - 1 ... */
+    announce(PA, "DRONE_2");
+    uint32_t adversarial = lost_ack_latency(0, adv, sizeof adv, 200);
+    CHECK_INT(adversarial, SW_CFG_SENT_BOUND_MS - 1);
+
+    /* random arrivals and random cycle gaps within the promise: never above the bound, never before the deadline */
+    uint32_t seed = 12345, over = 0, early = 0;
+    for (int i = 0; i < 400; i++) {
+        uint8_t g[40];
+        for (unsigned j = 0; j < sizeof g; j++) {
+            seed = seed * 1664525u + 1013904223u;
+            g[j] = (uint8_t)(1 + (seed >> 16) % SW_CFG_TICK_MS);
+        }
+        seed = seed * 1664525u + 1013904223u;
+        announce(PA, "DRONE_2");
+        uint32_t e = lost_ack_latency((seed >> 16) % (SW_CFG_TICK_MS + 1), g, sizeof g, 300 + i % 100);
+        over += e > SW_CFG_SENT_BOUND_MS;
+        early += e < SW_CFG_SENT_TIMEOUT_MS;
+    }
+    CHECK_INT(over, 0);
+    CHECK_INT(early, 0);
+}
+
 static void adapter_config_status(void)
 {
     setup("DRONE_1");
@@ -1335,6 +1427,7 @@ void test_uart_v2(void)
     fmt_exact_tests();
     adapter_basic();
     adapter_send();
+    adapter_sent_latency();
     adapter_config_status();
     adapter_state_id();
     adapter_dup_id();

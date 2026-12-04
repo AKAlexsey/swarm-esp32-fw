@@ -489,7 +489,7 @@ static void scenario_sent_results(void)
     a.node[1].down = false;
     a.drop_status[0] = true;
     CHECK_INT(sw_mesh_send(&a.node[0].m, a.node[1].mac, data, 2, &seq), SW_MESH_OK);
-    sim_run(&a, 90, 10);
+    sim_run(&a, SW_CFG_SENT_TIMEOUT_MS - 10, 10);
     CHECK_INT(a.node[0].sent_fail, 1);
     sim_run(&a, 10, 10);
     CHECK_INT(a.node[0].sent_fail, 2);

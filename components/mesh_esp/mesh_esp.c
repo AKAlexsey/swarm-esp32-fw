@@ -386,9 +386,13 @@ static void mesh_task(void *arg)
     uint32_t last_tick = now_ms();
     uint32_t last_snap = 0;
     for (;;) {
-        /* Wake on a frame, or after MESH_ESP_LOOP_MS: commands are polled, so the cost of a second wake source
-         * (a queue set) is traded for at most MESH_ESP_LOOP_MS of command latency. */
-        bool got = xQueueReceive(s_rxq, &ev, pdMS_TO_TICKS(MESH_ESP_LOOP_MS)) == pdTRUE;
+        /* Wake on a frame, or when MESH_ESP_LOOP_MS have passed since the last tick: commands are polled, so the cost of a
+         * second wake source (a queue set) is traded for at most MESH_ESP_LOOP_MS of command latency. The wait is the time LEFT
+         * of the period (not a fresh period after the loop's own work), so the gap between two ticks stays <= MESH_ESP_LOOP_MS
+         * = SW_CFG_TICK_MS, which the `sent` deadline (sw_mesh_cfg.h) counts on. At least 1 ms, so a slow loop never spins. */
+        uint32_t since = now_ms() - last_tick;
+        uint32_t left = since >= MESH_ESP_LOOP_MS ? 1 : MESH_ESP_LOOP_MS - since;
+        bool got = xQueueReceive(s_rxq, &ev, pdMS_TO_TICKS(left)) == pdTRUE;
         for (unsigned n = 0; got && n < 2 * MESH_ESP_RX_Q_DEPTH; n++) {      /* bounded: new frames keep arriving */
             if (ev.kind == EV_RX) {
                 if (s_hooks.rx != NULL) {
