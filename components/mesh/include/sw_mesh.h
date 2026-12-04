@@ -39,8 +39,12 @@ typedef struct {
     void (*on_peer_id)(void *ctx, const sw_peer_t *p, const char *old_id);   /* id changed (also "" -> first id) */
     void (*on_msg)(void *ctx, const uint8_t src[SW_MAC_LEN], bool unicast, uint16_t seq,
                    const uint8_t *payload, size_t len, int8_t rssi);
+    /* A peer's STATE (contract 8.2 peer_state). Rate-gated PER PEER to our own state_hz: at most one call per
+     * 1/state_hz, the newest state wins (a state that arrives inside the gate replaces the held one; the held one is
+     * delivered at the first tick after the gate opens). age_ms: how old the state is NOW (its age when the peer put
+     * it on air, plus the time it was held here). rssi: of the frame that carried it. */
     void (*on_state)(void *ctx, const uint8_t src[SW_MAC_LEN], uint16_t age_ms,
-                     const uint8_t *blob, size_t len, int8_t rssi);   /* age_ms: age of the blob when it was sent */
+                     const uint8_t *blob, size_t len, int8_t rssi);
     /* A frame from another MAC that carries the id of an ACTIVE peer, or our own id: the frame is ignored (no join, no
      * delivery). Reported once per (MAC, id): not again until that MAC is heard with another id (or becomes a peer), or
      * our own id changes. rx_dup_id still counts every ignored frame. A MAC that carries the id of a LOST peer is a board
@@ -54,6 +58,8 @@ typedef struct {
     uint32_t tx_radio_fail;          /* radio_send returned false */
     uint32_t tx_blocked_no_id;       /* a frame was due or requested but our id is empty (tx_requires_id) */
     uint32_t state_stale_skips;      /* state slots skipped because the last set_state was older than state_max_age_ms */
+    uint32_t rx_state_held;          /* peer STATEs that arrived inside the rate gate and were held */
+    uint32_t rx_state_replaced;      /* held STATEs replaced by a newer one, never delivered (the gate's "older ones are dropped") */
     uint32_t tx_status_uni_ok, tx_status_uni_fail, tx_status_bcast_ok, tx_status_bcast_fail, tx_status_unknown;
     /* rx */
     uint32_t rx_ok;                  /* valid frames processed (not counting full-table drops) */
@@ -82,6 +88,16 @@ typedef struct {
     char    id[SW_ID_MAX + 1];
 } sw_dup_t;
 
+/* the newest STATE of one peer, waiting for the rate gate to open (indexed like the peer table) */
+typedef struct {
+    bool     pending;
+    uint16_t len;
+    uint16_t age_ms;                 /* age when it was put on air */
+    int8_t   rssi;
+    uint32_t rx_ms;                  /* local time it arrived */
+    uint8_t  data[SW_AIR_STATE_MAX];
+} sw_state_hold_t;
+
 typedef struct {
     const sw_mesh_hal_t  *hal;
     void                 *hctx;
@@ -93,6 +109,7 @@ typedef struct {
     sw_peers_t            peers;
     sw_dup_t              dup[SW_CFG_DUP_TRACK];   /* reported duplicate (MAC, id) pairs */
     uint8_t               dup_next;
+    sw_state_hold_t       hold[SW_PEERS_MAX];
     sw_timebase_t         tb;
     sw_ranging_t          ranging;
     uint16_t              bseq;          /* broadcast-stream sequence (announce, state, broadcast msg) */

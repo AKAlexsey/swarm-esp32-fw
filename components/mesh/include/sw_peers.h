@@ -48,6 +48,8 @@ typedef struct {
     uint32_t seq_resyncs;            /* big jumps: sender reboot or very long gap */
     uint32_t tx_ok;                  /* unicast frames to this peer acknowledged by the radio */
     uint32_t tx_fail;                /* unicast frames to this peer that the radio reported as failed */
+    bool     state_has_last;         /* a STATE of this peer has been delivered (the peer_state rate gate) */
+    uint32_t state_last_ms;          /* local time of the last delivered STATE */
     bool     has_seq;
     uint16_t last_seq;
     uint32_t seq_bits;               /* bit k set: seq (last_seq - k) was received; bit 0 is last_seq */

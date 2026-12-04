@@ -190,6 +190,44 @@ static void scenario_state(void)
     CHECK(a.node[2].states > seen[2] + 8);
 }
 
+/* Contract 8.2: a peer sending at 3x our rate. Node 1 allows 3 peer_state per peer per second (its own state_hz), node 0 sends
+ * at 10 Hz. Jitter on the air makes some frames late. Node 2 keeps the default pace to see the gates are independent. */
+static void scenario_state_gate(void)
+{
+    sim_air_t a;
+    make(&a, 3, 21);
+    start(&a);
+    sw_mesh_cfg_t slow = a.cfg;
+    slow.state_hz = 3;                                           /* node 1 only */
+    CHECK(sw_mesh_set_config(&a.node[1].m, &slow));
+    sim_run(&a, 2000, 10);
+    for (int i = 0; i < 3; i++) {
+        a.node[i].states = 0;
+        a.node[i].states_from[0] = 0;
+    }
+    uint32_t sent0 = sw_mesh_counters(&a.node[0].m)->tx_state;
+    sim_run_feeding(&a, 20000, 10, 0, 33);                       /* the Pi hands node 0 a new state every 33 ms */
+    uint32_t sent = sw_mesh_counters(&a.node[0].m)->tx_state - sent0;
+    CHECK(sent >= 195 && sent <= 205);                           /* 10 Hz over 20 s */
+    CHECK(sw_mesh_counters(&a.node[1].m)->rx_state_held >= 100);          /* most states arrived inside the gate */
+    CHECK(sw_mesh_counters(&a.node[1].m)->rx_state_replaced >= 50);       /* and were replaced by a newer one */
+    /* at most 3 per second: 60 in 20 s (+1 for the open gate at the start), and still close to 3 per second */
+    CHECK(a.node[1].states_from[0] <= 61);
+    CHECK(a.node[1].states_from[0] >= 58);
+    /* the held state is the newest one, delivered promptly: its age is the sender's (<= 33 ms) plus the hold (< gate + tick) */
+    CHECK(a.node[1].last_state_age < 33 + 334 + 10 + 10);
+    /* node 2 keeps 10 Hz: nearly all of node 0's states */
+    CHECK(a.node[2].states_from[0] >= 195 && a.node[2].states_from[0] <= 205);
+    CHECK_INT(a.node[1].leaves, 0);
+
+    /* the sender at 3x our rate really gets 3x: a gate of 1 Hz gives 1 per second */
+    slow.state_hz = 1;
+    CHECK(sw_mesh_set_config(&a.node[1].m, &slow));
+    a.node[1].states_from[0] = 0;
+    sim_run_feeding(&a, 10000, 10, 0, 33);
+    CHECK(a.node[1].states_from[0] >= 9 && a.node[1].states_from[0] <= 11);
+}
+
 static void scenario_reset(void)
 {
     sim_air_t a;
@@ -424,6 +462,7 @@ void test_mesh_sim(void)
     scenario_discovery();
     scenario_routing();
     scenario_state();
+    scenario_state_gate();
     scenario_reset();
     scenario_loss();
     scenario_timebase();

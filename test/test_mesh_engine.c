@@ -23,6 +23,7 @@ typedef struct {
     char     last_id[SW_ID_MAX + 1];
     bool     last_uni;
     uint16_t last_seq, last_age;
+    uint8_t  last_b0;
     size_t   last_plen;
     int8_t   last_rssi;
     uint8_t  last_src[SW_MAC_LEN];
@@ -64,9 +65,9 @@ static void k_msg(void *c, const uint8_t *src, bool uni, uint16_t seq, const uin
 }
 static void k_state(void *c, const uint8_t *src, uint16_t age, const uint8_t *blob, size_t len, int8_t rssi)
 {
-    (void)blob;
     fk_t *f = c;
     f->states++;
+    f->last_b0 = len > 0 ? blob[0] : 0;
     f->last_age = age;
     f->last_plen = len;
     f->last_rssi = rssi;
@@ -451,6 +452,150 @@ static void test_empty_id_silence(void)
     CHECK_INT(f.nsent, sent);
 }
 
+/* Contract 8.2: peer_state is delivered at most state_hz times per peer (OUR state_hz), the newest wins, a held state is
+ * delivered when the gate opens, at a tick. */
+static size_t mk_state(uint8_t *buf, uint16_t seq, uint8_t tag, uint16_t age)
+{
+    sw_air_frame_t sf;
+    memset(&sf, 0, sizeof sf);
+    strcpy(sf.id, "DRONE_2");
+    sf.type = SW_AIR_STATE;
+    sf.seq = seq;
+    sf.age_ms = age;
+    sf.data = &tag;
+    sf.len = 1;
+    int r = sw_air_encode(buf, SW_AIR_FRAME_MAX, SW, &sf);
+    return r > 0 ? (size_t)r : 0;
+}
+
+static void test_state_gate(void)
+{
+    sw_mesh_cfg_t c;
+    cfg_f1(&c);
+    c.state_hz = 5;                                      /* a 200 ms gate */
+    c.announce_ms = 5000;
+    c.peer_timeout_ms = 10000;
+    sw_mesh_t m;
+    fk_t f;
+    uint8_t buf[SW_AIR_FRAME_MAX];
+    fk_start(&f, &m, &c);
+    CHECK(sw_mesh_set_id(&m, "DRONE_1"));
+    const sw_mesh_counters_t *k = sw_mesh_counters(&m);
+    uint16_t seq = 0;
+    size_t n;
+
+    n = mk_state(buf, seq++, 1, 7);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);        /* the gate is open: delivered at once */
+    CHECK_INT(f.states, 1);
+    CHECK_INT(f.last_b0, 1);
+    CHECK_INT(f.last_age, 7);
+
+    f.now += 50;
+    n = mk_state(buf, seq++, 2, 7);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);        /* inside the gate: held */
+    f.now += 50;
+    n = mk_state(buf, seq++, 3, 7);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);        /* a newer one replaces it: 2 is dropped */
+    CHECK_INT(f.states, 1);
+    CHECK_INT(k->rx_state_held, 2);
+    CHECK_INT(k->rx_state_replaced, 1);
+    f.now += 50;
+    sw_mesh_tick(&m);                                    /* 150 ms after the first: still closed */
+    CHECK_INT(f.states, 1);
+    f.now += 49;
+    sw_mesh_tick(&m);                                    /* 199 ms */
+    CHECK_INT(f.states, 1);
+    f.now += 1;
+    sw_mesh_tick(&m);                                    /* 200 ms: the gate opens, the newest (3) goes out */
+    CHECK_INT(f.states, 2);
+    CHECK_INT(f.last_b0, 3);
+    CHECK_INT(f.last_age, 7 + 100);                      /* it was held for 100 ms: age_ms is its age NOW */
+    sw_mesh_tick(&m);
+    f.now += 100;
+    sw_mesh_tick(&m);
+    CHECK_INT(f.states, 2);                              /* delivered once, not again */
+
+    /* a state that arrives while the gate is open and nothing is held goes straight through; a held one is superseded */
+    f.now += 200;                                        /* 300 ms after the delivery: open */
+    n = mk_state(buf, seq++, 4, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    CHECK_INT(f.states, 3);
+    CHECK_INT(f.last_b0, 4);
+    f.now += 10;
+    n = mk_state(buf, seq++, 5, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);        /* held */
+    f.now += 190;                                        /* the gate is open, but no tick ran yet ... */
+    n = mk_state(buf, seq++, 6, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);        /* ... a newer one arrives: it goes out, 5 is dropped for good */
+    CHECK_INT(f.states, 4);
+    CHECK_INT(f.last_b0, 6);
+    f.now += 300;
+    sw_mesh_tick(&m);
+    CHECK_INT(f.states, 4);
+
+    /* a peer that is lost loses its held state: nothing is delivered for it afterwards */
+    f.now += 100;
+    n = mk_state(buf, seq++, 7, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);        /* gate: 400 ms since the last one: delivered */
+    CHECK_INT(f.states, 5);
+    f.now += 10;
+    n = mk_state(buf, seq++, 8, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);        /* held */
+    f.now += 20000;                                      /* a very late tick: the peer expires first, so its held state is not delivered */
+    sw_mesh_tick(&m);
+    CHECK_INT(f.leaves, 1);
+    CHECK_INT(f.states, 5);
+    run_ticks(&f, &m, 1000, 10);
+    CHECK_INT(f.states, 5);
+
+    /* heard again: fresh start, the first state goes straight through */
+    n = mk_state(buf, seq++, 9, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    CHECK_INT(f.states, 6);
+    CHECK_INT(f.last_b0, 9);
+
+    /* the gate follows our own state_hz at once: 10 Hz = 100 ms */
+    c.state_hz = 10;
+    CHECK(sw_mesh_set_config(&m, &c));
+    f.now += 100;
+    n = mk_state(buf, seq++, 10, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    CHECK_INT(f.states, 7);
+
+    /* a held state's age saturates instead of wrapping */
+    c.state_hz = 1;                                      /* a 1 s gate */
+    CHECK(sw_mesh_set_config(&m, &c));
+    f.now += 1000;
+    n = mk_state(buf, seq++, 11, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    CHECK_INT(f.states, 8);
+    f.now += 10;
+    n = mk_state(buf, seq++, 12, 65530);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);        /* held, already 65.5 s old */
+    run_ticks(&f, &m, 1000, 10);
+    CHECK_INT(f.states, 9);
+    CHECK_INT(f.last_age, 65535);
+
+    /* three peers are gated independently */
+    fk_start(&f, &m, &c);
+    CHECK(sw_mesh_set_id(&m, "DRONE_1"));
+    c.state_hz = 5;
+    CHECK(sw_mesh_set_config(&m, &c));
+    n = mk_state(buf, 0, 1, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    sw_air_frame_t sf;
+    memset(&sf, 0, sizeof sf);
+    strcpy(sf.id, "DRONE_3");
+    sf.type = SW_AIR_STATE;
+    uint8_t tag = 2;
+    sf.data = &tag;
+    sf.len = 1;
+    int r = sw_air_encode(buf, sizeof buf, SW, &sf);
+    f.now += 10;
+    sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, (size_t)r);
+    CHECK_INT(f.states, 2);                              /* B's gate is its own: not blocked by A's delivery */
+}
+
 /* the biggest frames with the longest id: air version 2 puts the sender id in every header */
 static void test_size_limits(void)
 {
@@ -660,6 +805,7 @@ static void test_rx(void)
     sf.data = pl;
     sf.len = 5;
     int r = sw_air_encode(buf, sizeof buf, SW, &sf);
+    f.now += 200;                                                       /* past the peer_state gate of the first state */
     sw_mesh_on_radio_rx(&m, PEER_B, -61, buf, (size_t)r);
     CHECK_INT(f.states, 2);
     CHECK_INT(f.last_age, 123);
@@ -668,6 +814,7 @@ static void test_rx(void)
     CHECK_INT(k->rx_seq_dup, 1);
     sf.seq = 4;                                                         /* seq 3 is skipped */
     r = sw_air_encode(buf, sizeof buf, SW, &sf);
+    f.now += 200;
     sw_mesh_on_radio_rx(&m, PEER_B, -61, buf, (size_t)r);
     CHECK_INT(f.states, 3);
     CHECK_INT(sw_mesh_peer_find(&m, PEER_B)->lost, 1);
@@ -1038,6 +1185,7 @@ void test_mesh_engine(void)
     test_cfg();
     test_tx();
     test_state();
+    test_state_gate();
     test_size_limits();
     test_empty_id_silence();
     test_send_api();

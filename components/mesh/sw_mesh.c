@@ -19,6 +19,31 @@ static uint32_t state_period_ms(const sw_mesh_cfg_t *c)
     return (1000u + c->state_hz / 2u) / c->state_hz;   /* state_hz is validated to 1..10 */
 }
 
+/* the peer_state rate gate: at most state_hz STATEs per peer reach the sink (the period is rounded UP, so never more) */
+static uint32_t gate_period_ms(const sw_mesh_cfg_t *c)
+{
+    return (1000u + c->state_hz - 1u) / c->state_hz;
+}
+
+static bool gate_open(const sw_mesh_t *m, const sw_peer_t *p, uint32_t t)
+{
+    return !p->state_has_last || tdiff(t, p->state_last_ms) >= (int32_t)gate_period_ms(&m->cfg);
+}
+
+static sw_state_hold_t *hold_of(sw_mesh_t *m, const sw_peer_t *p)
+{
+    return &m->hold[p - m->peers.e];
+}
+
+static void deliver_state(sw_mesh_t *m, sw_peer_t *p, uint16_t age, const uint8_t *blob, size_t len, int8_t rssi, uint32_t t)
+{
+    p->state_has_last = true;
+    p->state_last_ms = t;
+    if (m->sink != NULL && m->sink->on_state != NULL) {
+        m->sink->on_state(m->sctx, p->mac, age, blob, len, rssi);
+    }
+}
+
 /* a schedule slot at *next is due at `t`: advance it by one period, re-anchor if we are more than a period late */
 static bool slot_due(uint32_t *next, uint32_t t, uint32_t period)
 {
@@ -181,6 +206,7 @@ static void on_leave_cb(void *ctx, const sw_peer_t *p)
 {
     sw_mesh_t *m = ctx;
     m->cnt.peer_leaves++;
+    hold_of(m, p)->pending = false;                 /* a lost peer's held state is stale: never delivered */
     if (m->sink != NULL && m->sink->on_peer_leave != NULL) {
         m->sink->on_peer_leave(m->sctx, p);
     }
@@ -192,6 +218,16 @@ void sw_mesh_tick(sw_mesh_t *m)
 
     if (sw_peers_expire(&m->peers, t, m->cfg.peer_timeout_ms, on_leave_cb, m) > 0) {
         refresh_candidate(m, t);
+    }
+    for (unsigned i = 0; i < SW_PEERS_MAX; i++) {         /* the gate opened for a held STATE: deliver the newest one */
+        sw_peer_t *p = &m->peers.e[i];
+        sw_state_hold_t *h = &m->hold[i];
+        if (h->pending && p->used && p->state == SW_PEER_ACTIVE && gate_open(m, p, t)) {
+            uint32_t held = (uint32_t)tdiff(t, h->rx_ms);
+            uint32_t age = h->age_ms + held;
+            h->pending = false;
+            deliver_state(m, p, age > 0xFFFFu ? 0xFFFFu : (uint16_t)age, h->data, h->len, h->rssi, t);
+        }
     }
     sw_timebase_tick(&m->tb, t);
     sw_ranging_tick(&m->ranging, sw_timebase_now(&m->tb, t));
@@ -270,6 +306,7 @@ void sw_mesh_on_radio_rx(sw_mesh_t *m, const uint8_t src[SW_MAC_LEN], int8_t rss
     }
 
     if (r.joined) {
+        hold_of(m, p)->pending = false;
         sw_peers_set_id(p, f.id, NULL);              /* it joins with the id its frame carries */
         m->cnt.peer_joins++;
         refresh_candidate(m, t);
@@ -290,11 +327,25 @@ void sw_mesh_on_radio_rx(sw_mesh_t *m, const uint8_t src[SW_MAC_LEN], int8_t rss
     case SW_AIR_ANNOUNCE:
         sw_timebase_on_announce(&m->tb, src, f.mesh_time_ms, (f.flags & SW_AIR_F_TIME_VALID) != 0, t);
         break;
-    case SW_AIR_STATE:
-        if (m->sink != NULL && m->sink->on_state != NULL) {
-            m->sink->on_state(m->sctx, src, f.age_ms, f.data, f.len, rssi);
+    case SW_AIR_STATE: {
+        sw_state_hold_t *h = hold_of(m, p);
+        if (gate_open(m, p, t)) {
+            h->pending = false;                      /* a newer state supersedes a held one */
+            deliver_state(m, p, f.age_ms, f.data, f.len, rssi, t);
+        } else {                                     /* inside the gate: keep only the newest */
+            if (h->pending) {
+                m->cnt.rx_state_replaced++;
+            }
+            m->cnt.rx_state_held++;
+            h->pending = true;
+            h->len = (uint16_t)f.len;                /* <= SW_AIR_STATE_MAX: the decoder enforces it */
+            h->age_ms = f.age_ms;
+            h->rssi = rssi;
+            h->rx_ms = t;
+            memcpy(h->data, f.data, f.len);
         }
         break;
+    }
     case SW_AIR_MSG:
         if (m->sink != NULL && m->sink->on_msg != NULL) {
             m->sink->on_msg(m->sctx, src, (f.flags & SW_AIR_F_UNICAST) != 0, f.seq, f.data, f.len, rssi);
