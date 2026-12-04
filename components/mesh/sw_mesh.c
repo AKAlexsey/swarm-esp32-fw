@@ -86,8 +86,9 @@ static bool tx_allowed(sw_mesh_t *m)
     return true;
 }
 
-static sw_mesh_err_t tx_frame(sw_mesh_t *m, const uint8_t *dst, const sw_air_frame_t *f)
+static sw_mesh_err_t tx_frame(sw_mesh_t *m, const uint8_t *dst, sw_air_frame_t *f)
 {
+    memcpy(f->id, m->id, sizeof f->id);       /* air v2: every frame names its sender */
     int n = sw_air_encode(m->txbuf, sizeof m->txbuf, m->cfg.swarm_id, f);
     if (n <= 0) {
         return SW_MESH_E_ARG;     /* callers validate sizes first, so this means a programming error */
@@ -111,7 +112,6 @@ static void tx_announce(sw_mesh_t *m, uint32_t t)
     f.seq = m->bseq;
     f.mesh_time_ms = sw_timebase_now(&m->tb, t);
     f.caps = sw_ranging_caps(&m->ranging);
-    memcpy(f.id, m->id, sizeof f.id);
     if (tx_frame(m, NULL, &f) == SW_MESH_OK) {
         m->bseq++;
         m->cnt.tx_announce++;
@@ -190,6 +190,7 @@ void sw_mesh_on_radio_rx(sw_mesh_t *m, const uint8_t src[SW_MAC_LEN], int8_t rss
     case SW_AIR_E_SWARM:   m->cnt.rx_bad_swarm++; return;
     case SW_AIR_E_VERSION: m->cnt.rx_bad_version++; return;
     case SW_AIR_E_TYPE:    m->cnt.rx_bad_type++; return;
+    case SW_AIR_E_ID:      m->cnt.rx_bad_id++; return;
     default:               m->cnt.rx_bad_payload++; return;
     }
 
@@ -216,15 +217,13 @@ void sw_mesh_on_radio_rx(sw_mesh_t *m, const uint8_t src[SW_MAC_LEN], int8_t rss
     }
 
     if (r.is_new) {
-        if (f.type == SW_AIR_ANNOUNCE) {
-            sw_peers_set_id(p, f.id, NULL);          /* a new peer joins with the id it announced */
-        }
+        sw_peers_set_id(p, f.id, NULL);              /* a new peer joins with the id its first frame carries */
         m->cnt.peer_joins++;
         refresh_candidate(m, t);
         if (m->sink != NULL && m->sink->on_peer_join != NULL) {
             m->sink->on_peer_join(m->sctx, p);
         }
-    } else if (f.type == SW_AIR_ANNOUNCE) {
+    } else {
         char old[SW_ID_MAX + 1];
         if (sw_peers_set_id(p, f.id, old)) {
             m->cnt.peer_id_changes++;

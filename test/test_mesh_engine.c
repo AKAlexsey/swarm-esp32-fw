@@ -398,6 +398,40 @@ static void test_state(void)
     CHECK_INT(f.nsent, 0);
 }
 
+/* the biggest frames with the longest id: air version 2 puts the sender id in every header */
+static void test_size_limits(void)
+{
+    sw_mesh_cfg_t c;
+    cfg_f1(&c);
+    sw_mesh_t m;
+    fk_t f;
+    sw_air_frame_t d;
+    uint8_t pl[SW_AIR_PAYLOAD_MAX + 1];
+    memset(pl, 0x42, sizeof pl);
+    fk_start(&f, &m, &c);
+    CHECK(sw_mesh_set_id(&m, "ABCDEFGHIJKLMNOP"));
+
+    /* STATE carrying the contract's biggest `data` (180 bytes) = 24 + 2 + 180 = 206 bytes on air, 44 bytes of room left */
+    CHECK(sw_mesh_set_state(&m, pl, SW_AIR_DATA_MAX));
+    sw_mesh_tick(&m);
+    sw_mesh_tick(&m);
+    CHECK_INT(sw_air_decode(f.last, f.last_len, SW, &d), SW_AIR_OK);
+    CHECK_INT(d.type, SW_AIR_STATE);
+    CHECK_INT(d.len, 180);
+    CHECK_INT(f.last_len, 206);
+    CHECK_STR(d.id, "ABCDEFGHIJKLMNOP");
+
+    /* the biggest state and message the engine accepts fill exactly the 250 bytes ESP-NOW allows */
+    CHECK(sw_mesh_set_state(&m, pl, SW_AIR_STATE_MAX));
+    f.now += 200;
+    sw_mesh_tick(&m);
+    CHECK_INT(f.last_len, SW_AIR_FRAME_MAX);
+    CHECK(!sw_mesh_set_state(&m, pl, SW_AIR_STATE_MAX + 1));
+    CHECK_INT(sw_mesh_broadcast(&m, pl, SW_AIR_PAYLOAD_MAX, NULL), SW_MESH_OK);
+    CHECK_INT(f.last_len, SW_AIR_FRAME_MAX);
+    CHECK_INT(sw_mesh_broadcast(&m, pl, SW_AIR_PAYLOAD_MAX + 1, NULL), SW_MESH_E_TOO_BIG);
+}
+
 static void test_send_api(void)
 {
     sw_mesh_cfg_t c;
@@ -426,7 +460,7 @@ static void test_send_api(void)
     sw_mesh_on_radio_rx(&m, PEER_A, -55, buf, n);
     CHECK_INT(f.joins, 1);
     CHECK_INT(sw_mesh_send(&m, PEER_A, pl, SW_AIR_PAYLOAD_MAX, &seq), SW_MESH_OK);
-    CHECK_INT(f.last_len, SW_AIR_FRAME_MAX);
+    CHECK_INT(f.last_len, SW_AIR_HDR_MIN + 7 + SW_AIR_PAYLOAD_MAX);          /* our id DRONE_1 is 7 characters */
     CHECK(!f.last_bcast);
     CHECK(sw_mac_equal(f.last_dst, PEER_A));
     CHECK_INT(sw_air_decode(f.last, f.last_len, SW, &d), SW_AIR_OK);
@@ -550,7 +584,7 @@ static void test_rx(void)
     CHECK_INT(k->peer_id_changes, 1);
 
     /* a peer first seen through a STATE frame has no id yet; its announce then reports "" -> id */
-    n = mk(buf, SW_AIR_STATE, 0, 0, NULL, 0, pl, 10);
+    n = mk(buf, SW_AIR_STATE, 0, 0, "", 0, pl, 10);
     sw_mesh_on_radio_rx(&m, PEER_B, -61, buf, n);
     CHECK_INT(f.joins, 2);
     CHECK_STR(f.last_id, "");
@@ -566,6 +600,7 @@ static void test_rx(void)
     /* STATE age is passed through; MSG unicast / broadcast; duplicates and late frames are not delivered twice */
     sw_air_frame_t sf;
     memset(&sf, 0, sizeof sf);
+    strcpy(sf.id, "DRONE_3");
     sf.type = SW_AIR_STATE;
     sf.seq = 2;
     sf.age_ms = 123;
@@ -594,7 +629,7 @@ static void test_rx(void)
     sw_mesh_on_radio_rx(&m, PEER_B, -61, buf, (size_t)r);
     CHECK_INT(f.states, 3);
     CHECK_INT(k->rx_seq_dup, 2);
-    n = mk(buf, SW_AIR_MSG, SW_AIR_F_UNICAST, 77, NULL, 0, pl, 33);
+    n = mk(buf, SW_AIR_MSG, SW_AIR_F_UNICAST, 77, "DRONE_3", 0, pl, 33);
     sw_mesh_on_radio_rx(&m, PEER_B, -62, buf, n);
     CHECK_INT(f.msgs, 1);
     CHECK(f.last_uni);
@@ -602,18 +637,18 @@ static void test_rx(void)
     CHECK_INT(f.last_plen, 33);
     sw_mesh_on_radio_rx(&m, PEER_B, -62, buf, n);                      /* unicast is not stream-checked: delivered again */
     CHECK_INT(f.msgs, 2);
-    n = mk(buf, SW_AIR_MSG, 0, 5, NULL, 0, pl, 0);
+    n = mk(buf, SW_AIR_MSG, 0, 5, "DRONE_3", 0, pl, 0);
     sw_mesh_on_radio_rx(&m, PEER_B, -62, buf, n);
     CHECK_INT(f.msgs, 3);
     CHECK(!f.last_uni);
     CHECK_INT(f.last_plen, 0);
     const sw_peer_t *pb = sw_mesh_peer_find(&m, PEER_B);
     CHECK_INT(pb->lost, 0);                                             /* seq 0..5 all seen: no gaps */
-    n = mk(buf, SW_AIR_MSG, 0, 7, NULL, 0, pl, 4);                      /* seq 6 skipped */
+    n = mk(buf, SW_AIR_MSG, 0, 7, "DRONE_3", 0, pl, 4);                      /* seq 6 skipped */
     sw_mesh_on_radio_rx(&m, PEER_B, -62, buf, n);
     CHECK_INT(f.msgs, 4);
     CHECK_INT(pb->lost, 1);
-    n = mk(buf, SW_AIR_MSG, 0, 6, NULL, 0, pl, 5);                      /* it arrives late: still delivered, no longer lost */
+    n = mk(buf, SW_AIR_MSG, 0, 6, "DRONE_3", 0, pl, 5);                      /* it arrives late: still delivered, no longer lost */
     sw_mesh_on_radio_rx(&m, PEER_B, -62, buf, n);
     CHECK_INT(f.msgs, 5);
     CHECK_INT(f.last_plen, 5);
@@ -623,7 +658,7 @@ static void test_rx(void)
     /* reserved ranging frames: counted by sw_ranging, not delivered anywhere, but they keep the peer alive */
     uint8_t types[] = {SW_AIR_RANGE_POLL, SW_AIR_RANGE_RESP, SW_AIR_RANGE_FINAL, SW_AIR_RANGE_REPORT, SW_AIR_RANGE_SCHED};
     for (size_t i = 0; i < sizeof types; i++) {
-        n = mk(buf, types[i], 0, 0, NULL, 0, pl, 9);
+        n = mk(buf, types[i], 0, 0, "DRONE_7", 0, pl, 9);
         sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
     }
     const sw_ranging_t *rg = sw_mesh_ranging(&m);
@@ -634,7 +669,7 @@ static void test_rx(void)
     CHECK_INT(rg->rx_sched, 1);
     CHECK_INT(sw_ranging_rx_total(rg), 5);
     CHECK_INT(sw_ranging_caps(rg), 0);
-    n = mk(buf, 0x1F, 0, 0, NULL, 0, pl, 9);                            /* inside the reserved block, no name yet */
+    n = mk(buf, 0x1F, 0, 0, "DRONE_7", 0, pl, 9);                            /* inside the reserved block, no name yet */
     sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
     CHECK_INT(rg->rx_other, 1);
     CHECK_INT(sw_ranging_rx_total(rg), 6);
@@ -669,9 +704,9 @@ static void test_rx(void)
     CHECK(sw_mesh_init(&m2, &c, &FHAL, &g, NULL, NULL));
     n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "DRONE_2", 0, NULL, 0);
     sw_mesh_on_radio_rx(&m2, PEER_A, -50, buf, n);
-    n = mk(buf, SW_AIR_STATE, 0, 1, NULL, 0, pl, 3);
+    n = mk(buf, SW_AIR_STATE, 0, 1, "DRONE_2", 0, pl, 3);
     sw_mesh_on_radio_rx(&m2, PEER_A, -50, buf, n);
-    n = mk(buf, SW_AIR_MSG, 0, 2, NULL, 0, pl, 3);
+    n = mk(buf, SW_AIR_MSG, 0, 2, "DRONE_2", 0, pl, 3);
     sw_mesh_on_radio_rx(&m2, PEER_A, -50, buf, n);
     n = mk(buf, SW_AIR_ANNOUNCE, 0, 3, "DRONE_8", 0, NULL, 0);
     sw_mesh_on_radio_rx(&m2, PEER_A, -50, buf, n);
@@ -824,6 +859,7 @@ void test_mesh_engine(void)
     test_cfg();
     test_tx();
     test_state();
+    test_size_limits();
     test_send_api();
     test_rx();
     test_dup_id_once();

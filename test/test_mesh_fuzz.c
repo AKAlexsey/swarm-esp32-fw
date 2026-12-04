@@ -80,10 +80,10 @@ static size_t mutate(uint8_t *buf, size_t len, size_t cap)
         }
         break;
     case 4:   /* header field attack: type, version, id_len */
-        if (len > 6) {
+        if (len > 7) {
             buf[2 + rnd_n(2)] = (uint8_t)rnd();
-            if (rnd_n(2) && len > 13) {
-                buf[13] = (uint8_t)rnd();
+            if (rnd_n(2)) {
+                buf[7] = (uint8_t)rnd();
             }
         }
         break;
@@ -123,7 +123,7 @@ static void fuzz_decoder(void)
         if (e != SW_AIR_OK) {
             bad++;
             CHECK(e > SW_AIR_OK && e < SW_AIR_E_ARG);
-            if (len < SW_AIR_HDR_LEN) {
+            if (len < SW_AIR_HDR_MIN) {
                 CHECK_INT(e, SW_AIR_E_SHORT);
             }
             if (len > SW_AIR_FRAME_MAX) {
@@ -131,10 +131,10 @@ static void fuzz_decoder(void)
             }
         } else {
             ok++;
-            CHECK(len >= SW_AIR_HDR_LEN && len <= SW_AIR_FRAME_MAX);
+            CHECK(len >= SW_AIR_HDR_MIN && len <= SW_AIR_FRAME_MAX);
             CHECK(sw_air_type_valid(g.type));
             CHECK(g.len <= SW_AIR_PAYLOAD_MAX);
-            CHECK(g.len == 0 || (g.data >= in + SW_AIR_HDR_LEN && g.data + g.len <= in + len));
+            CHECK(g.len == 0 || (g.data >= in + SW_AIR_HDR_MIN && g.data + g.len <= in + len));
             CHECK(sw_air_id_valid(g.id));
             if (g.len > 0) {
                 volatile uint8_t sink = g.data[0] ^ g.data[g.len - 1];   /* the pointer must be readable */
@@ -355,7 +355,7 @@ static void fuzz_accounting(void)
     }
     const sw_mesh_counters_t *k = sw_mesh_counters(&m);
     unsigned long sum = (unsigned long)k->rx_ok + k->rx_own + k->rx_bad_len + k->rx_bad_swarm + k->rx_bad_version +
-                        k->rx_bad_type + k->rx_bad_payload + k->rx_peers_full;
+                        k->rx_bad_type + k->rx_bad_id + k->rx_bad_payload + k->rx_peers_full;
     CHECK_INT(sum, calls);
     CHECK(k->rx_peers_full > 0);
     CHECK(k->peer_joins > 0 && k->peer_leaves > 0);

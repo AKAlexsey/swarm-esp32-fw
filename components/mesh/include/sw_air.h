@@ -3,25 +3,33 @@
  * written and read field by field, never by casting a struct onto the buffer. Decoding is total: any input of
  * any length yields either a valid frame or an error code, and never reads out of bounds.
  *
- * Frame (SW_AIR_VERSION 1), at most SW_AIR_FRAME_MAX = 250 bytes (the ESP-NOW v1 limit):
- *   off len  field
- *    0   2   swarm_id  u16 LE   frames of another swarm are dropped
- *    2   1   version   u8       SW_AIR_VERSION
- *    3   1   type      u8       sw_air_type_t
- *    4   1   flags     u8       SW_AIR_F_*
- *    5   2   seq       u16 LE   see below
- *    7   n   payload            n = 0..SW_AIR_PAYLOAD_MAX, length is the radio length minus 7
- * The sender is identified by the source MAC the radio reports; it is not repeated here.
+ * Frame (SW_AIR_VERSION 2), at most SW_AIR_FRAME_MAX = 250 bytes (the ESP-NOW v1 limit). Every frame carries the
+ * sender's drone id (contract section 10), so the header is 8 + id_len bytes, 8..24:
+ *    off  len  field
+ *     0    2   swarm_id  u16 LE   frames of another swarm are dropped
+ *     2    1   version   u8       SW_AIR_VERSION (2). Version 1 frames (7-byte header, no sender id) are rejected
+ *     3    1   type      u8       sw_air_type_t
+ *     4    1   flags     u8       SW_AIR_F_*
+ *     5    2   seq       u16 LE   see below
+ *     7    1   id_len    u8       0..16
+ *     8   id_len  id      [A-Z0-9_]*, no terminator. An empty id is only sent by a node that does not require one
+ *   8+id_len  n  payload          n = frame length - 8 - id_len, 0..SW_AIR_PAYLOAD_MAX
+ * The sender is identified by the source MAC the radio reports AND by this id. Frames from another MAC that carry
+ * the id of an active peer are ignored by the engine (contract 8.3, "dup_id").
  *
  * seq: ANNOUNCE, STATE and broadcast MSG share ONE per-sender counter (the "broadcast stream"), so a gap seen by a
  * receiver means lost frames. A unicast MSG carries a separate per-sender unicast counter instead (not part of the
  * stream: the MAC layer acknowledges and retries unicast). Ranging frames carry seq 0 and are not in the stream.
  *
  * Payloads:
- *   ANNOUNCE     mesh_time u32 LE | caps u16 LE | id_len u8 (0..16) | id[id_len]     (exactly 7 + id_len bytes)
+ *   ANNOUNCE     mesh_time u32 LE | caps u16 LE      (exactly 6 bytes; the id is in the header)
  *   STATE        age_ms u16 LE | blob[0..SW_AIR_STATE_MAX]    age_ms: how old the blob was when it was put on air
  *   MSG          opaque, 0..SW_AIR_PAYLOAD_MAX   flag SW_AIR_F_UNICAST: addressed to one peer
- *   0x10..0x1F   reserved for ranging (0x10..0x14 named), opaque to this layer, handed to sw_ranging */
+ *   0x10..0x1F   reserved for ranging (0x10..0x14 named), opaque to this layer, handed to sw_ranging
+ *
+ * Size budget: the limits below are the ones that hold for the longest id (16 characters), so a frame never
+ * overflows 250 bytes whatever the sender's id is. The contract limit of 180 bytes of `data` (SW_AIR_DATA_MAX)
+ * fits with 46 bytes to spare: STATE = 24 + 2 + 180 = 206 bytes. */
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
@@ -31,14 +39,16 @@
 extern "C" {
 #endif
 
-#define SW_AIR_VERSION      1
+#define SW_AIR_VERSION      2
 #define SW_AIR_FRAME_MAX    250                              /* ESP-NOW v1 payload limit */
-#define SW_AIR_HDR_LEN      7
-#define SW_AIR_PAYLOAD_MAX  (SW_AIR_FRAME_MAX - SW_AIR_HDR_LEN)   /* 243 */
-#define SW_AIR_STATE_HDR    2                                /* age_ms */
-#define SW_AIR_STATE_MAX    (SW_AIR_PAYLOAD_MAX - SW_AIR_STATE_HDR)   /* 241 */
-#define SW_AIR_ANN_FIXED    7                                /* mesh_time + caps + id_len */
 #define SW_ID_MAX           16                               /* drone id, [A-Z0-9_]{0,16} (contract v1: set_id) */
+#define SW_AIR_HDR_MIN      8                                /* swarm, version, type, flags, seq, id_len (empty id) */
+#define SW_AIR_HDR_MAX      (SW_AIR_HDR_MIN + SW_ID_MAX)     /* 24: with the longest id */
+#define SW_AIR_PAYLOAD_MAX  (SW_AIR_FRAME_MAX - SW_AIR_HDR_MAX)   /* 226, whatever the id length */
+#define SW_AIR_STATE_HDR    2                                /* age_ms */
+#define SW_AIR_STATE_MAX    (SW_AIR_PAYLOAD_MAX - SW_AIR_STATE_HDR)   /* 224 */
+#define SW_AIR_ANN_PAYLOAD  6                                /* mesh_time + caps */
+#define SW_AIR_DATA_MAX     180                              /* contract 8.1/8.2: `data` of send / set_state, serialized */
 #define SW_MAC_LEN          6
 
 typedef enum {
@@ -64,11 +74,12 @@ typedef enum {
 
 typedef enum {
     SW_AIR_OK = 0,
-    SW_AIR_E_SHORT,      /* shorter than the header */
+    SW_AIR_E_SHORT,      /* shorter than the fixed header (8 bytes) */
     SW_AIR_E_LONG,       /* longer than SW_AIR_FRAME_MAX */
     SW_AIR_E_SWARM,      /* another swarm id */
     SW_AIR_E_VERSION,    /* unknown air version */
     SW_AIR_E_TYPE,       /* unknown type */
+    SW_AIR_E_ID,         /* sender id malformed: id_len above 16, longer than the frame, or characters outside [A-Z0-9_] */
     SW_AIR_E_PAYLOAD,    /* payload malformed for this type */
     SW_AIR_E_ARG         /* encode: bad argument or output buffer too small */
 } sw_air_err_t;
@@ -77,10 +88,10 @@ typedef struct {
     uint8_t        type;
     uint8_t        flags;
     uint16_t       seq;
+    char           id[SW_ID_MAX + 1];   /* the sender's id, every frame. NUL-terminated, "" allowed */
     /* ANNOUNCE */
     uint32_t       mesh_time_ms;
     uint16_t       caps;
-    char           id[SW_ID_MAX + 1];   /* NUL-terminated, "" allowed */
     /* STATE */
     uint16_t       age_ms;
     /* STATE blob, MSG payload, reserved-frame payload. On decode it points into the input buffer and is valid

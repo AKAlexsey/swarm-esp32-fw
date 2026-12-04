@@ -56,7 +56,7 @@ typedef struct {
     uint32_t rx_ok;                  /* valid frames processed (not counting full-table drops) */
     uint32_t rx_own;                 /* frames from our own MAC, ignored */
     uint32_t rx_bad_len;             /* shorter than the header or longer than 250 bytes */
-    uint32_t rx_bad_swarm, rx_bad_version, rx_bad_type, rx_bad_payload;
+    uint32_t rx_bad_swarm, rx_bad_version, rx_bad_type, rx_bad_id, rx_bad_payload;
     uint32_t rx_peers_full;          /* valid frames from a new MAC dropped: the table is full */
     uint32_t rx_seq_dup, rx_seq_old; /* stream frames dropped as duplicates / late */
     uint32_t rx_dup_id;
