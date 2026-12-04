@@ -19,6 +19,10 @@ typedef struct {
     size_t   last_len;
     /* sink */
     int      joins, leaves, ids, msgs, states, dups;
+    int      sent_results;
+    uint16_t sent_seq;
+    bool     sent_uni, sent_ok;
+    sw_sent_reason_t sent_reason;
     char     last_old_id[SW_ID_MAX + 1];
     char     last_id[SW_ID_MAX + 1];
     bool     last_uni;
@@ -74,7 +78,16 @@ static void k_state(void *c, const uint8_t *src, uint16_t age, const uint8_t *bl
     memcpy(f->last_src, src, SW_MAC_LEN);
 }
 static void k_dup(void *c, const uint8_t *src, const char *id) { fk_t *f = c; f->dups++; strcpy(f->last_id, id); memcpy(f->last_dup_src, src, SW_MAC_LEN); }
-static const sw_mesh_sink_t FSINK = {k_join, k_leave, k_id, k_msg, k_state, k_dup};
+static void k_sent(void *c, uint16_t seq, bool uni, bool ok, sw_sent_reason_t reason)
+{
+    fk_t *f = c;
+    f->sent_results++;
+    f->sent_seq = seq;
+    f->sent_uni = uni;
+    f->sent_ok = ok;
+    f->sent_reason = reason;
+}
+static const sw_mesh_sink_t FSINK = {k_join, k_leave, k_id, k_msg, k_state, k_dup, k_sent};
 
 static void fk_start(fk_t *f, sw_mesh_t *m, const sw_mesh_cfg_t *cfg)
 {
@@ -106,11 +119,30 @@ static size_t mk(uint8_t *buf, uint8_t type, uint8_t flags, uint16_t seq, const 
     return r > 0 ? (size_t)r : 0;
 }
 
+/* Most tests model a working radio; result/timeout tests below call the engine tick directly. */
+static void fk_tick(fk_t *f, sw_mesh_t *m)
+{
+    (void)f;
+    for (unsigned pass = 0; pass < 2; pass++) {
+        while (m->pend_n > 0) {
+            uint8_t dst[SW_MAC_LEN];
+            memcpy(dst, m->pend[0].dst, sizeof dst);
+            sw_mesh_on_send_status(m, dst, true);
+        }
+        sw_mesh_tick(m);
+    }
+    while (m->pend_n > 0) {
+        uint8_t dst[SW_MAC_LEN];
+        memcpy(dst, m->pend[0].dst, sizeof dst);
+        sw_mesh_on_send_status(m, dst, true);
+    }
+}
+
 static void run_ticks(fk_t *f, sw_mesh_t *m, uint32_t ms, uint32_t step)
 {
     for (uint32_t i = 0; i < ms; i += step) {
         f->now += step;
-        sw_mesh_tick(m);
+        fk_tick(f, m);
     }
 }
 
@@ -221,7 +253,7 @@ static void test_tx(void)
     sw_mesh_cfg_t c2 = c;
     c2.tx_requires_id = false;
     fk_start(&f, &m, &c2);
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     CHECK_INT(f.nsent, 1);
     CHECK_INT(sw_air_decode(f.last, f.last_len, SW, &d), SW_AIR_OK);
     CHECK_STR(d.id, "");
@@ -236,7 +268,7 @@ static void test_tx(void)
     int announces = 0;
     for (uint32_t t = 0; t <= 5000; t += 10) {
         int before = f.nsent;
-        sw_mesh_tick(&m);
+        fk_tick(&f, &m);
         if (f.nsent > before) {
             announces++;
             CHECK_INT(f.last_len, 7 + 7 + 7);
@@ -263,33 +295,33 @@ static void test_tx(void)
     /* the same ms twice, and a tick 5 s late: no double frame, no catch-up burst */
     fk_start(&f, &m, &c);
     sw_mesh_set_id(&m, "DRONE_1");
-    sw_mesh_tick(&m);
-    sw_mesh_tick(&m);
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
+    fk_tick(&f, &m);
+    fk_tick(&f, &m);
     CHECK_INT(f.nsent, 1);
     f.now += 5000;
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     CHECK_INT(f.nsent, 2);
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     CHECK_INT(f.nsent, 2);
     f.now += 499;
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     CHECK_INT(f.nsent, 2);                               /* re-anchored: the next one is a full period after the late one */
     f.now += 1;
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     CHECK_INT(f.nsent, 3);
 
     /* a radio that refuses frames is counted, and the seq does not advance */
     fk_start(&f, &m, &c);
     sw_mesh_set_id(&m, "DRONE_1");
     f.send_ok = false;
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     CHECK_INT(sw_mesh_counters(&m)->tx_radio_fail, 1);
     CHECK_INT(sw_mesh_counters(&m)->tx_announce, 0);
     CHECK_INT(sw_mesh_broadcast(&m, (const uint8_t *)"x", 1, NULL), SW_MESH_E_RADIO);
     f.send_ok = true;
     f.now += 500;
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     sw_air_decode(f.last, f.last_len, SW, &d);
     CHECK_INT(d.seq, 0);
 }
@@ -308,7 +340,7 @@ static void test_state(void)
 
     fk_start(&f, &m, &c);
     sw_mesh_set_id(&m, "DRONE_1");
-    sw_mesh_tick(&m);                                   /* the announce */
+    fk_tick(&f, &m);                                   /* the announce */
     CHECK_INT(f.nsent, 1);
     CHECK(!sw_mesh_state_fresh(&m));
     run_ticks(&f, &m, 1000, 10);
@@ -323,7 +355,7 @@ static void test_state(void)
     sw_mesh_set_state(&m, blob, 20);
     int before = f.nsent;
     f.now += 70;                                        /* the slot is due: the state is 70 ms old */
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     CHECK_INT(f.nsent - before, 1);
     CHECK_INT(sw_air_decode(f.last, f.last_len, SW, &d), SW_AIR_OK);
     CHECK_INT(d.type, SW_AIR_STATE);
@@ -341,7 +373,7 @@ static void test_state(void)
             sw_mesh_set_state(&m, blob, 20);
         }
         int b = f.nsent;
-        sw_mesh_tick(&m);
+        fk_tick(&f, &m);
         if (f.nsent > b) {
             n += f.nsent - b;
             sw_air_decode(f.last, f.last_len, SW, &d);
@@ -388,7 +420,7 @@ static void test_state(void)
     c.state_hz = 3;
     fk_start(&f, &m, &c);
     sw_mesh_set_id(&m, "DRONE_1");
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     for (int i = 0; i < 300; i++) {
         sw_mesh_set_state(&m, blob, 3);
         run_ticks(&f, &m, 10, 10);
@@ -500,19 +532,19 @@ static void test_state_gate(void)
     CHECK_INT(k->rx_state_held, 2);
     CHECK_INT(k->rx_state_replaced, 1);
     f.now += 50;
-    sw_mesh_tick(&m);                                    /* 150 ms after the first: still closed */
+    fk_tick(&f, &m);                                    /* 150 ms after the first: still closed */
     CHECK_INT(f.states, 1);
     f.now += 49;
-    sw_mesh_tick(&m);                                    /* 199 ms */
+    fk_tick(&f, &m);                                    /* 199 ms */
     CHECK_INT(f.states, 1);
     f.now += 1;
-    sw_mesh_tick(&m);                                    /* 200 ms: the gate opens, the newest (3) goes out */
+    fk_tick(&f, &m);                                    /* 200 ms: the gate opens, the newest (3) goes out */
     CHECK_INT(f.states, 2);
     CHECK_INT(f.last_b0, 3);
     CHECK_INT(f.last_age, 7 + 100);                      /* it was held for 100 ms: age_ms is its age NOW */
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     f.now += 100;
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     CHECK_INT(f.states, 2);                              /* delivered once, not again */
 
     /* a state that arrives while the gate is open and nothing is held goes straight through; a held one is superseded */
@@ -530,7 +562,7 @@ static void test_state_gate(void)
     CHECK_INT(f.states, 4);
     CHECK_INT(f.last_b0, 6);
     f.now += 300;
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     CHECK_INT(f.states, 4);
 
     /* a peer that is lost loses its held state: nothing is delivered for it afterwards */
@@ -542,7 +574,7 @@ static void test_state_gate(void)
     n = mk_state(buf, seq++, 8, 0);
     sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);        /* held */
     f.now += 20000;                                      /* a very late tick: the peer expires first, so its held state is not delivered */
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     CHECK_INT(f.leaves, 1);
     CHECK_INT(f.states, 5);
     run_ticks(&f, &m, 1000, 10);
@@ -611,8 +643,8 @@ static void test_size_limits(void)
 
     /* STATE carrying the contract's biggest `data` (180 bytes) = 24 + 2 + 180 = 206 bytes on air, 44 bytes of room left */
     CHECK_INT(sw_mesh_set_state(&m, pl, SW_AIR_DATA_MAX), SW_MESH_OK);
-    sw_mesh_tick(&m);
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
+    fk_tick(&f, &m);
     CHECK_INT(sw_air_decode(f.last, f.last_len, SW, &d), SW_AIR_OK);
     CHECK_INT(d.type, SW_AIR_STATE);
     CHECK_INT(d.len, 180);
@@ -622,7 +654,7 @@ static void test_size_limits(void)
     /* the biggest state and message the engine accepts fill exactly the 250 bytes ESP-NOW allows */
     CHECK_INT(sw_mesh_set_state(&m, pl, SW_AIR_STATE_MAX), SW_MESH_OK);
     f.now += 200;
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     CHECK_INT(f.last_len, SW_AIR_FRAME_MAX);
     CHECK_INT(sw_mesh_set_state(&m, pl, SW_AIR_STATE_MAX + 1), SW_MESH_E_TOO_BIG);
     CHECK_INT(sw_mesh_broadcast(&m, pl, SW_AIR_PAYLOAD_MAX, NULL), SW_MESH_OK);
@@ -666,6 +698,7 @@ static void test_send_api(void)
     CHECK(d.flags & SW_AIR_F_UNICAST);
     CHECK_INT(d.seq, 0);
     CHECK_INT(seq, 0);
+    sw_mesh_on_send_status(&m, PEER_A, true);
     CHECK_INT(sw_mesh_send(&m, PEER_A, pl, 0, &seq), SW_MESH_OK);                /* an empty message is fine */
     CHECK_INT(seq, 1);
     /* broadcasts use the stream counter, unicasts their own */
@@ -674,6 +707,8 @@ static void test_send_api(void)
     sw_air_decode(f.last, f.last_len, SW, &d);
     CHECK((d.flags & SW_AIR_F_UNICAST) == 0);
     CHECK_INT(d.seq, 0);
+    static const uint8_t broadcast_mac[SW_MAC_LEN] = {255,255,255,255,255,255};
+    sw_mesh_on_send_status(&m, broadcast_mac, true);
     CHECK_INT(sw_mesh_broadcast(&m, pl, 5, &seq), SW_MESH_OK);
     CHECK_INT(seq, 1);
     CHECK_INT(sw_mesh_counters(&m)->tx_msg_uni, 2);
@@ -681,7 +716,7 @@ static void test_send_api(void)
 
     /* the peer leaves: send fails cleanly again; a unicast failure from the radio is reported */
     f.now += 2001;
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     CHECK_INT(f.leaves, 1);
     CHECK_INT(sw_mesh_send(&m, PEER_A, pl, 4, NULL), SW_MESH_E_NO_PEER);
     sw_mesh_on_radio_rx(&m, PEER_A, -55, buf, n);                                 /* re-join */
@@ -980,7 +1015,7 @@ static void test_time(void)
     /* our announce says "valid" and carries our mesh time */
     sw_air_frame_t d;
     sw_mesh_set_id(&m, "DRONE_1");
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     CHECK_INT(sw_air_decode(f.last, f.last_len, SW, &d), SW_AIR_OK);
     CHECK(d.flags & SW_AIR_F_TIME_VALID);
     CHECK_INT(d.mesh_time_ms, 777777 + 250);
@@ -1165,7 +1200,7 @@ static void test_lost_peers(void)
     CHECK_INT(sw_mesh_counters(&m)->rx_peers_full, 1);
     CHECK(sw_mesh_peer_find(&m, extra) == NULL);
     f.now += 2000 - 100 * SW_PEERS_MAX + 105;                    /* peers 0 and 1 are now older than the timeout */
-    sw_mesh_tick(&m);
+    fk_tick(&f, &m);
     unsigned lost_n = SW_PEERS_MAX - sw_mesh_peer_active_count(&m);
     CHECK(lost_n >= 2 && lost_n < SW_PEERS_MAX);
     uint8_t first[SW_MAC_LEN] = {0x02, 0, 0, 0, 1, 0};
@@ -1180,6 +1215,188 @@ static void test_lost_peers(void)
     CHECK_INT(sw_mesh_counters(&m)->rx_peers_full, 1);
 }
 
+static void test_sent_results(void)
+{
+    sw_mesh_cfg_t c;
+    sw_mesh_cfg_default(&c);
+    sw_mesh_t m;
+    fk_t f;
+    uint8_t buf[SW_AIR_FRAME_MAX];
+    const uint8_t data[] = "{}";
+    static const uint8_t bc[SW_MAC_LEN] = {255,255,255,255,255,255};
+    fk_start(&f, &m, &c);
+    sw_mesh_set_id(&m, "SELF");
+    size_t n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "A", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "B", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
+    sw_mesh_set_state(&m, data, 2);
+    sw_mesh_tick(&m); /* ANNOUNCE occupies broadcast; STATE must retry, not lose this period */
+    CHECK_INT(m.pend_n, 1);
+    CHECK_INT(m.cnt.tx_state, 0);
+    CHECK_INT(sw_mesh_broadcast(&m, data, 2, NULL), SW_MESH_E_QUEUE_FULL);
+    sw_mesh_on_send_status(&m, bc, true);
+    f.now += 10;
+    sw_mesh_tick(&m);
+    CHECK_INT(m.cnt.tx_state, 1);
+    CHECK_INT(f.sent_results, 0);
+    sw_mesh_on_send_status(&m, bc, false); /* no API result for an internal frame */
+    uint16_t bseq, aseq, aseq2, b2seq;
+    CHECK_INT(sw_mesh_broadcast(&m, data, 2, &bseq), SW_MESH_OK);
+    CHECK_INT(sw_mesh_send(&m, PEER_A, data, 2, &aseq), SW_MESH_OK);
+    int sent = f.nsent;
+    uint16_t unchanged = 54321;
+    CHECK_INT(sw_mesh_send(&m, PEER_A, data, 2, &unchanged), SW_MESH_E_QUEUE_FULL);
+    CHECK_INT(unchanged, 54321);
+    CHECK_INT(f.nsent, sent); /* no second frame can produce an ACK that would be assigned to the first */
+    CHECK_INT(sw_mesh_next_seq(&m, true), (uint16_t)(aseq + 1));
+    CHECK_INT(sw_mesh_send(&m, PEER_B, data, 2, &b2seq), SW_MESH_OK);
+    sw_mesh_on_send_status(&m, PEER_B, true); /* destination queues are independent */
+    CHECK_INT(f.sent_seq, b2seq);
+    CHECK(f.sent_uni && f.sent_ok);
+    sw_mesh_on_send_status(&m, PEER_A, false);
+    CHECK_INT(f.sent_seq, aseq);
+    CHECK(!f.sent_ok);
+    CHECK_INT(f.sent_reason, SW_SENT_TX_FAIL);
+    CHECK_INT(sw_mesh_send(&m, PEER_A, data, 2, &aseq2), SW_MESH_OK);
+    sw_mesh_on_send_status(&m, PEER_A, true);
+    CHECK_INT(f.sent_seq, aseq2);
+    CHECK(f.sent_ok);
+    sw_mesh_on_send_status(&m, bc, true);
+    CHECK_INT(f.sent_seq, bseq);
+    CHECK(!f.sent_uni && f.sent_ok);
+    CHECK_INT(f.sent_results, 4);
+    sw_mesh_on_send_status(&m, bc, true);
+    CHECK_INT(f.sent_results, 4);
+    CHECK_INT(m.cnt.tx_status_nomatch, 1);
+
+    /* Missing callback at exact100ms, wrapping local clock. Destination stays blocked until late callback arrives. */
+    fk_start(&f, &m, &c);
+    sw_mesh_set_id(&m, "SELF");
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "A", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    f.now = UINT32_MAX - 50;
+    m.next_announce_ms = f.now + 1000;
+    m.next_state_ms = f.now + 1000;
+    CHECK_INT(sw_mesh_send(&m, PEER_A, data, 2, &aseq), SW_MESH_OK);
+    f.now += 20;
+    CHECK_INT(sw_mesh_send(&m, PEER_A, data, 2, NULL), SW_MESH_E_QUEUE_FULL);
+    CHECK_INT(f.sent_results, 0);
+    f.now += 79;
+    sw_mesh_tick(&m);
+    CHECK_INT(f.sent_results, 0);
+    f.now++;
+    sw_mesh_tick(&m);
+    CHECK_INT(f.sent_results, 1);
+    CHECK_INT(f.sent_seq, aseq);
+    CHECK_INT(f.sent_reason, SW_SENT_TX_FAIL);
+    CHECK_INT(sw_mesh_send(&m, PEER_A, data, 2, NULL), SW_MESH_E_QUEUE_FULL);
+    CHECK_INT(sw_mesh_broadcast(&m, data, 2, &bseq), SW_MESH_OK);
+    sw_mesh_on_send_status(&m, bc, true);
+    CHECK_INT(f.sent_results, 2);
+    CHECK(f.sent_ok);
+    f.now += 1000;
+    sw_mesh_on_send_status(&m, PEER_A, true); /* late ACK consumes marker, never reverses failure */
+    CHECK_INT(f.sent_results, 2);
+    CHECK_INT(sw_mesh_send(&m, PEER_A, data, 2, &aseq), SW_MESH_OK);
+    f.now += SW_CFG_SENT_TIMEOUT_MS; /* callback itself enforces deadline, with no preceding tick */
+    sw_mesh_on_send_status(&m, PEER_A, true);
+    CHECK_INT(f.sent_results, 3);
+    CHECK(!f.sent_ok);
+    CHECK_INT(m.pend_n, 0);
+    CHECK_INT(m.cnt.tx_status_timeout, 2);
+
+    /* Historical destinations can fill the static table even after their lost peer slots are reused. */
+    fk_start(&f, &m, &c);
+    for (unsigned j = 0; j < SW_CFG_PENDING_MAX; j++) {
+        sw_mesh_set_id(&m, "SELF");
+        uint8_t mac[SW_MAC_LEN] = {2,0,0,0,0,(uint8_t)(j + 1)};
+        n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "PEER", 0, NULL, 0);
+        sw_mesh_on_radio_rx(&m, mac, -50, buf, n);
+        CHECK_INT(sw_mesh_send(&m, mac, data, 2, NULL), SW_MESH_OK);
+        sw_mesh_set_id(&m, ""); /* no internal TX while expiring this peer */
+        f.now += c.peer_timeout_ms + 1;
+        sw_mesh_tick(&m);
+    }
+    CHECK_INT(m.pend_n, SW_CFG_PENDING_MAX);
+    sw_mesh_set_id(&m, "SELF");
+    sent = f.nsent;
+    CHECK_INT(sw_mesh_broadcast(&m, data, 2, &unchanged), SW_MESH_E_QUEUE_FULL);
+    CHECK_INT(f.nsent, sent);
+    CHECK_INT(sw_mesh_time_offset_ms(&m), 0);
+    m.tb.offset = -1234;
+    CHECK_INT(sw_mesh_time_offset_ms(&m), -1234);
+    CHECK_INT(sw_mesh_time_now(&m), f.now - 1234);
+}
+
+static void test_identity_regressions(void)
+{
+    sw_mesh_cfg_t c;
+    sw_mesh_cfg_default(&c);
+    sw_mesh_t m;
+    fk_t f;
+    uint8_t buf[SW_AIR_FRAME_MAX];
+    const uint8_t data[] = "{}";
+    fk_start(&f, &m, &c);
+    CHECK_INT(sw_mesh_send(&m, PEER_A, data, 2, NULL), SW_MESH_E_NO_ID);
+    sw_mesh_set_id(&m, "SELF");
+    size_t n = mk_state(buf, 0, 1, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    CHECK_INT(f.states, 1);
+    f.now += 50;
+    n = mk_state(buf, 1, 2, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n); /* held under DRONE_2 */
+    f.now += 50;
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 2, "NEW_ID", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    CHECK_INT(f.ids, 1);
+    /* A delayed broadcast MSG from the old identity must not rename NEW_ID or deliver under its name. */
+    n = mk(buf, SW_AIR_MSG, 0, 0, "DRONE_2", 0, data, 2);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    CHECK(sw_mesh_peer_find_id(&m, "NEW_ID") != NULL);
+    CHECK_INT(f.ids, 1);
+    CHECK_INT(f.msgs, 0);
+    f.now += 100;
+    fk_tick(&f, &m);
+    CHECK_INT(f.states, 1); /* old identity's held payload must not be attributed to NEW_ID */
+    f.now += c.peer_timeout_ms + 1;
+    fk_tick(&f, &m);
+    CHECK_INT(sw_mesh_peer_active_count(&m), 0);
+    sw_mesh_set_id(&m, "");
+    CHECK_INT(sw_mesh_send(&m, PEER_A, data, 2, NULL), SW_MESH_E_NO_ID); /* lost peer too */
+    fk_start(&f, &m, &c);
+    sw_mesh_set_id(&m, "SELF");
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "OLD_ID", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 2, "NEW_ID", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    n = mk(buf, SW_AIR_MSG, 0, 1, "OLD_ID", 0, data, 2);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    CHECK_INT(m.cnt.rx_seq_old, 1);
+    CHECK(sw_mesh_peer_find_id(&m, "NEW_ID") != NULL);
+    CHECK_INT(f.ids, 1);
+    CHECK_INT(f.msgs, 0);
+
+    /* An ignored stale frame must not erase a different MAC's retained lost entry. */
+    fk_start(&f, &m, &c);
+    sw_mesh_set_id(&m, "SELF");
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "OLD_ID", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
+    f.now += c.peer_timeout_ms + 1;
+    fk_tick(&f, &m);
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "BEFORE", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 2, "NEW_ID", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    n = mk(buf, SW_AIR_MSG, 0, 1, "OLD_ID", 0, data, 2);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    CHECK_INT(m.cnt.rx_seq_old, 1);
+    CHECK(sw_mesh_peer_find(&m, PEER_B) != NULL);
+    CHECK_INT(sw_mesh_peer_total(&m), 2);
+    CHECK(sw_mesh_peer_find_id(&m, "NEW_ID") != NULL);
+
+}
+
 void test_mesh_engine(void)
 {
     test_cfg();
@@ -1189,6 +1406,8 @@ void test_mesh_engine(void)
     test_size_limits();
     test_empty_id_silence();
     test_send_api();
+    test_sent_results();
+    test_identity_regressions();
     test_rx();
     test_dup_id_once();
     test_lost_peers();

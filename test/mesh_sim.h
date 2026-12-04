@@ -33,6 +33,10 @@ typedef struct {
     uint32_t        clock_off;      /* local ms = global ms + clock_off */
     bool            down;           /* powered off: no ticks, hears nothing */
     int             joins, leaves, id_changes, msgs_uni, msgs_bcast, states, dup_ids;
+    int             sent_ok, sent_fail;
+    uint16_t        last_sent_seq;
+    bool            last_sent_uni;
+    sw_sent_reason_t last_sent_reason;
     int             states_from[SIM_MAX_NODES];     /* on_state count per sender index */
     int             msgs_from[SIM_MAX_NODES];
     uint8_t         last_msg[SW_AIR_PAYLOAD_MAX];
@@ -60,6 +64,7 @@ typedef struct sim_air {
     unsigned      loss_pct;         /* default per-link loss */
     uint8_t       link_loss[SIM_MAX_NODES][SIM_MAX_NODES];   /* 0..100, overrides loss_pct when 255 is not set */
     bool          link_set[SIM_MAX_NODES][SIM_MAX_NODES];
+    bool          drop_status[SIM_MAX_NODES]; /* deliberately lose callbacks from one node */
     uint32_t      delay_ms, jitter_ms;
     sim_flight_t  q[SIM_MAX_INFLIGHT];
     int           nq;

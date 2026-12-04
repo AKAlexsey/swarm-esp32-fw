@@ -144,24 +144,83 @@ static bool tx_allowed(sw_mesh_t *m)
     return true;
 }
 
-static sw_mesh_err_t tx_frame(sw_mesh_t *m, const uint8_t *dst, sw_air_frame_t *f)
+/* ---- pending sends: every frame handed to the radio gets an entry, so the radio's send statuses (which come in send
+ * order, one per frame, ours included) can be matched to the API sends that want a result ---- */
+
+static void pend_remove(sw_mesh_t *m, unsigned i)
+{
+    m->pend_n--;
+    memmove(&m->pend[i], &m->pend[i + 1], (m->pend_n - i) * sizeof m->pend[0]);
+}
+
+static void pend_report(sw_mesh_t *m, const sw_pend_t *e, bool ok)
+{
+    if (e->api && !e->expired && m->sink != NULL && m->sink->on_sent != NULL) {
+        m->sink->on_sent(m->sctx, e->seq, e->unicast, ok, ok ? SW_SENT_NONE : SW_SENT_TX_FAIL);
+    }
+}
+
+/* ESP-NOW statuses have only a destination, no application token. If one fails to arrive, later statuses for that
+ * destination cannot safely identify their frame. Fail all its outstanding API sends and retain their FIFO markers;
+ * refuse new frames there until every marker is drained by a callback. A permanently missing callback needs a radio/
+ * engine reset. Other destinations keep working. Never age markers out and risk reporting somebody else's ACK. */
+static void pend_expire(sw_mesh_t *m, uint32_t t)
+{
+    for (unsigned i = 0; i < m->pend_n; i++) {
+        sw_pend_t *e = &m->pend[i];
+        if (e->expired || tdiff(t, e->sent_ms) < (int32_t)SW_CFG_SENT_TIMEOUT_MS) {
+            continue;
+        }
+        uint8_t dst[SW_MAC_LEN];
+        memcpy(dst, e->dst, sizeof dst);
+        for (unsigned j = 0; j < m->pend_n; j++) {
+            sw_pend_t *p = &m->pend[j];
+            if (!p->expired && sw_mac_equal(p->dst, dst)) {
+                m->cnt.tx_status_timeout++;
+                pend_report(m, p, false);
+                p->expired = true;
+            }
+        }
+    }
+}
+
+static sw_mesh_err_t tx_frame(sw_mesh_t *m, const uint8_t *dst, sw_air_frame_t *f, bool api)
 {
     memcpy(f->id, m->id, sizeof f->id);       /* air v2: every frame names its sender */
     int n = sw_air_encode(m->txbuf, sizeof m->txbuf, m->cfg.swarm_id, f);
     if (n <= 0) {
         return SW_MESH_E_ARG;     /* callers validate sizes first, so this means a programming error */
     }
+    pend_expire(m, now(m));
+    const uint8_t *target = dst != NULL ? dst : BCAST_MAC;
+    for (unsigned i = 0; i < m->pend_n; i++) {
+        if (sw_mac_equal(m->pend[i].dst, target)) {
+            m->cnt.tx_pend_full++;
+            return SW_MESH_E_QUEUE_FULL; /* only one frame per destination: a lost callback cannot shift the next ACK */
+        }
+    }
+    if (m->pend_n >= SW_CFG_PENDING_MAX) {
+        m->cnt.tx_pend_full++;    /* an untracked frame would shift every later status onto the wrong frame: do not send */
+        return SW_MESH_E_QUEUE_FULL;
+    }
     if (!m->hal->radio_send(m->hctx, dst, m->txbuf, (size_t)n)) {
         m->cnt.tx_radio_fail++;
         return SW_MESH_E_RADIO;
     }
+    sw_pend_t *e = &m->pend[m->pend_n++];
+    memcpy(e->dst, dst != NULL ? dst : BCAST_MAC, SW_MAC_LEN);
+    e->sent_ms = now(m);
+    e->seq = f->seq;
+    e->api = api;
+    e->unicast = dst != NULL;
+    e->expired = false;
     return SW_MESH_OK;
 }
 
-static void tx_announce(sw_mesh_t *m, uint32_t t)
+static sw_mesh_err_t tx_announce(sw_mesh_t *m, uint32_t t)
 {
     if (!tx_allowed(m)) {
-        return;
+        return SW_MESH_OK;
     }
     sw_air_frame_t f;
     memset(&f, 0, sizeof f);
@@ -170,24 +229,26 @@ static void tx_announce(sw_mesh_t *m, uint32_t t)
     f.seq = m->bseq;
     f.mesh_time_ms = sw_timebase_now(&m->tb, t);
     f.caps = sw_ranging_caps(&m->ranging);
-    if (tx_frame(m, NULL, &f) == SW_MESH_OK) {
+    sw_mesh_err_t result = tx_frame(m, NULL, &f, false);
+    if (result == SW_MESH_OK) {
         m->bseq++;
         m->cnt.tx_announce++;
     }
+    return result;
 }
 
-static void tx_state(sw_mesh_t *m, uint32_t t)
+static sw_mesh_err_t tx_state(sw_mesh_t *m, uint32_t t)
 {
     if (!m->state_valid) {
-        return;                                         /* nothing to advertise */
+        return SW_MESH_OK;                                         /* nothing to advertise */
     }
     int32_t age = tdiff(t, m->state_set_ms);
     if (age < 0 || (uint32_t)age > m->cfg.state_max_age_ms) {
         m->cnt.state_stale_skips++;                     /* the Pi went quiet: do not keep advertising old data */
-        return;
+        return SW_MESH_OK;
     }
     if (!tx_allowed(m)) {
-        return;
+        return SW_MESH_OK;
     }
     sw_air_frame_t f;
     memset(&f, 0, sizeof f);
@@ -196,10 +257,12 @@ static void tx_state(sw_mesh_t *m, uint32_t t)
     f.age_ms = (uint16_t)age;                           /* <= state_max_age_ms <= 60000: fits u16 */
     f.data = m->state;
     f.len = m->state_len;
-    if (tx_frame(m, NULL, &f) == SW_MESH_OK) {
+    sw_mesh_err_t result = tx_frame(m, NULL, &f, false);
+    if (result == SW_MESH_OK) {
         m->bseq++;
         m->cnt.tx_state++;
     }
+    return result;
 }
 
 static void on_leave_cb(void *ctx, const sw_peer_t *p)
@@ -216,6 +279,7 @@ void sw_mesh_tick(sw_mesh_t *m)
 {
     uint32_t t = now(m);
 
+    pend_expire(m, t);
     if (sw_peers_expire(&m->peers, t, m->cfg.peer_timeout_ms, on_leave_cb, m) > 0) {
         refresh_candidate(m, t);
     }
@@ -232,11 +296,13 @@ void sw_mesh_tick(sw_mesh_t *m)
     sw_timebase_tick(&m->tb, t);
     sw_ranging_tick(&m->ranging, sw_timebase_now(&m->tb, t));
 
-    if (slot_due(&m->next_announce_ms, t, m->cfg.announce_ms)) {
-        tx_announce(m, t);
+    uint32_t due = m->next_announce_ms;
+    if (slot_due(&m->next_announce_ms, t, m->cfg.announce_ms) && tx_announce(m, t) == SW_MESH_E_QUEUE_FULL) {
+        m->next_announce_ms = due; /* retry at the next tick, preserving the original cadence */
     }
-    if (slot_due(&m->next_state_ms, t, state_period_ms(&m->cfg))) {
-        tx_state(m, t);
+    due = m->next_state_ms;
+    if (slot_due(&m->next_state_ms, t, state_period_ms(&m->cfg)) && tx_state(m, t) == SW_MESH_E_QUEUE_FULL) {
+        m->next_state_ms = due;
     }
 }
 
@@ -280,7 +346,12 @@ void sw_mesh_on_radio_rx(sw_mesh_t *m, const uint8_t src[SW_MAC_LEN], int8_t rss
             }
             return;
         }
-        sw_peers_drop_lost_id(&m->peers, f.id, src);
+        /* New/revived MACs have no sequence history: free the matching lost slot before allocation. An active
+         * MAC must first pass sequence checks, or an ignored old packet could erase somebody's lost history. */
+        const sw_peer_t *known = sw_peers_lookup(&m->peers, src);
+        if (known == NULL || known->state == SW_PEER_LOST) {
+            sw_peers_drop_lost_id(&m->peers, f.id, src);
+        }
     }
     dup_forget_mac(m, src);
 
@@ -300,11 +371,12 @@ void sw_mesh_on_radio_rx(sw_mesh_t *m, const uint8_t src[SW_MAC_LEN], int8_t rss
      * newer data, so only an opaque broadcast MSG is still delivered; ANNOUNCE and STATE are dropped. */
     if (r.seq == SW_SEQ_OLD) {
         m->cnt.rx_seq_old++;
-        if (f.type != SW_AIR_MSG) {
-            return;
+        if (f.type != SW_AIR_MSG || strcmp(p->id, f.id) != 0) {
+            return; /* a delayed message from an old identity must not roll the current identity back */
         }
     }
 
+    sw_peers_drop_lost_id(&m->peers, f.id, src);
     if (r.joined) {
         hold_of(m, p)->pending = false;
         sw_peers_set_id(p, f.id, NULL);              /* it joins with the id its frame carries */
@@ -316,6 +388,7 @@ void sw_mesh_on_radio_rx(sw_mesh_t *m, const uint8_t src[SW_MAC_LEN], int8_t rss
     } else {
         char old[SW_ID_MAX + 1];
         if (sw_peers_set_id(p, f.id, old)) {
+            hold_of(m, p)->pending = false; /* a held payload belongs to the identity that sent it */
             m->cnt.peer_id_changes++;
             if (m->sink != NULL && m->sink->on_peer_id != NULL) {
                 m->sink->on_peer_id(m->sctx, p, old);
@@ -362,23 +435,32 @@ void sw_mesh_on_send_status(sw_mesh_t *m, const uint8_t dst[SW_MAC_LEN], bool ok
     if (dst == NULL) {
         return;
     }
-    if (sw_mac_equal(dst, BCAST_MAC)) {
+    pend_expire(m, now(m));  /* a late ACK must not turn a timed-out API send into success */
+    bool bcast = sw_mac_equal(dst, BCAST_MAC);
+    /* the counters, by destination (a late status after a timeout still counts) */
+    if (bcast) {
         if (ok) {
             m->cnt.tx_status_bcast_ok++;
         } else {
             m->cnt.tx_status_bcast_fail++;
         }
-        return;
-    }
-    if (!sw_peers_tx_status(&m->peers, dst, ok)) {
+    } else if (!sw_peers_tx_status(&m->peers, dst, ok)) {
         m->cnt.tx_status_unknown++;
-        return;
-    }
-    if (ok) {
+    } else if (ok) {
         m->cnt.tx_status_uni_ok++;
     } else {
         m->cnt.tx_status_uni_fail++;
     }
+    /* the oldest frame still waiting for this destination is the one the radio reports on */
+    for (unsigned i = 0; i < m->pend_n; i++) {
+        if (sw_mac_equal(m->pend[i].dst, dst)) {
+            sw_pend_t e = m->pend[i];
+            pend_remove(m, i);
+            pend_report(m, &e, ok);
+            return;
+        }
+    }
+    m->cnt.tx_status_nomatch++;
 }
 
 /* ------------------------------------------------------------------ API */
@@ -440,12 +522,12 @@ sw_mesh_err_t sw_mesh_send(sw_mesh_t *m, const uint8_t dst[SW_MAC_LEN], const ui
     if (len > SW_AIR_PAYLOAD_MAX) {
         return SW_MESH_E_TOO_BIG;
     }
+    if (!tx_allowed(m)) {
+        return SW_MESH_E_NO_ID;
+    }
     const sw_peer_t *peer = sw_peers_lookup(&m->peers, dst);
     if (peer == NULL || peer->state != SW_PEER_ACTIVE) {
         return SW_MESH_E_NO_PEER;                   /* unknown, or lost (it stays in the table, but nobody answers) */
-    }
-    if (!tx_allowed(m)) {
-        return SW_MESH_E_NO_ID;
     }
     sw_air_frame_t f;
     memset(&f, 0, sizeof f);
@@ -454,7 +536,7 @@ sw_mesh_err_t sw_mesh_send(sw_mesh_t *m, const uint8_t dst[SW_MAC_LEN], const ui
     f.seq = m->useq;
     f.data = payload;
     f.len = len;
-    sw_mesh_err_t e = tx_frame(m, dst, &f);
+    sw_mesh_err_t e = tx_frame(m, dst, &f, true);
     if (e != SW_MESH_OK) {
         return e;
     }
@@ -483,7 +565,7 @@ sw_mesh_err_t sw_mesh_broadcast(sw_mesh_t *m, const uint8_t *payload, size_t len
     f.seq = m->bseq;
     f.data = payload;
     f.len = len;
-    sw_mesh_err_t e = tx_frame(m, NULL, &f);
+    sw_mesh_err_t e = tx_frame(m, NULL, &f, true);
     if (e != SW_MESH_OK) {
         return e;
     }
@@ -493,6 +575,11 @@ sw_mesh_err_t sw_mesh_broadcast(sw_mesh_t *m, const uint8_t *payload, size_t len
     m->bseq++;
     m->cnt.tx_msg_bcast++;
     return SW_MESH_OK;
+}
+
+uint16_t sw_mesh_next_seq(const sw_mesh_t *m, bool unicast)
+{
+    return unicast ? m->useq : m->bseq;
 }
 
 unsigned sw_mesh_peer_total(const sw_mesh_t *m)
@@ -539,6 +626,11 @@ void sw_mesh_counters_clear(sw_mesh_t *m)
 uint32_t sw_mesh_time_now(const sw_mesh_t *m)
 {
     return sw_timebase_now(&m->tb, now(m));
+}
+
+int32_t sw_mesh_time_offset_ms(const sw_mesh_t *m)
+{
+    return m->tb.offset;
 }
 
 bool sw_mesh_time_synced(const sw_mesh_t *m)

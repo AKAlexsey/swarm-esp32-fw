@@ -107,7 +107,19 @@ static void s_dup(void *c, const uint8_t *src, const char *id)
     n->dup_ids++;
     log_ev(n, EV_DUP_ID, src, id, false, 0, 0);
 }
-static const sw_mesh_sink_t SINK = {s_join, s_leave, s_id, s_msg, s_state, s_dup};
+static void s_sent(void *c, uint16_t seq, bool uni, bool ok, sw_sent_reason_t reason)
+{
+    sim_node_t *n = c;
+    if (ok) {
+        n->sent_ok++;
+    } else {
+        n->sent_fail++;
+    }
+    n->last_sent_seq = seq;
+    n->last_sent_uni = uni;
+    n->last_sent_reason = reason;
+}
+static const sw_mesh_sink_t SINK = {s_join, s_leave, s_id, s_msg, s_state, s_dup, s_sent};
 
 /* ---- HAL ---- */
 static bool h_send(void *c, const uint8_t *dst, const uint8_t *buf, size_t len)
@@ -140,7 +152,7 @@ static bool h_send(void *c, const uint8_t *dst, const uint8_t *buf, size_t len)
         memcpy(f->data, buf, len);
         any_ok = true;
     }
-    if (unicast) {                    /* the radio's send-status callback: MAC ACK received or not */
+    if (!a->drop_status[n->idx]) {    /* every transmitted frame gets a status, broadcasts included */
         if (a->nq >= SIM_MAX_INFLIGHT) {
             return false;
         }
@@ -150,7 +162,7 @@ static bool h_send(void *c, const uint8_t *dst, const uint8_t *buf, size_t len)
         f->from = n->idx;
         f->to = target;
         f->status_only = true;
-        f->status_ok = any_ok;
+        f->status_ok = !unicast || any_ok;
     }
     return true;
 }
@@ -216,14 +228,14 @@ void sim_set_ids(sim_air_t *a)
 
 static void deliver(sim_air_t *a, sim_flight_t *f)
 {
-    sim_node_t *to = &a->node[f->to];
     if (f->status_only) {
         sim_node_t *from = &a->node[f->from];
         if (!from->down) {
-            sw_mesh_on_send_status(&from->m, a->node[f->to].mac, f->status_ok);
+            sw_mesh_on_send_status(&from->m, f->to >= 0 ? a->node[f->to].mac : BCAST, f->status_ok);
         }
         return;
     }
+    sim_node_t *to = &a->node[f->to];
     if (to->down) {
         return;
     }

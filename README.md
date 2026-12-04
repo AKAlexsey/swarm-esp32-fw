@@ -115,9 +115,9 @@ Pure C11 behind two vtables, so the same code runs on the ESP32 (ESP-NOW glue, t
 initialises Wi-Fi or touches UART0, and nothing speaks the Pi contract: the mesh reports through `sw_mesh_sink_t`
 callbacks and is driven by a C API (`sw_mesh_init`, `_on_radio_rx`, `_on_send_status`, `_tick`, `_set_id`,
 `_set_state`, `_send`, `_broadcast`, the peer read API, `_counters`). The UART v2 JSON is task F2.
-`sw_mesh_t` is about 2 KB of static RAM; the six objects are about 5.7 KB of code.
+`sw_mesh_t` uses fixed storage for 16 peers, their held state blobs and 24 pending statuses (6744 bytes in the 64-bit host build).
 
-### Air protocol (ESP-NOW payload, firmware to firmware; air version 1)
+### Air protocol (ESP-NOW payload, firmware to firmware; air version 2)
 
 Little endian, written and read field by field (never a struct cast). Whole frame at most **250 bytes** (the ESP-NOW v1
 limit). The sender is identified by the source MAC the radio reports, so the MAC is not in the frame.
@@ -125,17 +125,19 @@ limit). The sender is identified by the source MAC the radio reports, so the MAC
 | Offset | Len | Field | Meaning |
 |---|---|---|---|
 | 0 | 2 | `swarm_id` | u16, default `0x5357`. Another value: dropped, counted (`rx_bad_swarm`) |
-| 2 | 1 | `version` | `1`. Anything else: dropped, counted (`rx_bad_version`) |
+| 2 | 1 | `version` | `2`. Anything else: dropped, counted (`rx_bad_version`) |
 | 3 | 1 | `type` | see below. Unknown: dropped, counted (`rx_bad_type`) |
 | 4 | 1 | `flags` | `0x01` UNICAST (MSG addressed to one peer), `0x02` TIME_VALID (ANNOUNCE: sender's mesh time is synchronised) |
 | 5 | 2 | `seq` | u16 per sender, see below |
-| 7 | n | payload | n = frame length - 7, at most 243 (`SW_AIR_PAYLOAD_MAX`) |
+| 7 | 1 | `id_len` | 0..16 |
+| 8 | `id_len` | sender id | `[A-Z0-9_]`, no NUL; present in every frame |
+| `8 + id_len` | n | payload | n = frame length minus header; conservative max 226 (`SW_AIR_PAYLOAD_MAX`) |
 
 | `type` | Name | Payload |
 |---|---|---|
-| `0x01` | ANNOUNCE | `mesh_time` u32 (off 7), `caps` u16 (off 11, bit 0 = ranging capable, 0 for now), `id_len` u8 (off 13, 0..16), `id[id_len]` (off 14, `[A-Z0-9_]`, no NUL). Exactly `14 + id_len` bytes, at most 30 |
-| `0x02` | STATE | `age_ms` u16 (off 7: how old the blob was when it went on air), `blob` (off 9, 0..241 bytes, opaque, from the Pi) |
-| `0x03` | MSG | opaque, 0..243 bytes. Flag UNICAST set: one peer; clear: broadcast |
+| `0x01` | ANNOUNCE | `mesh_time` u32 and `caps` u16, exactly 6 bytes; sender id is already in the header. Total 14..30 bytes |
+| `0x02` | STATE | `age_ms` u16 followed by opaque blob, up to 224 bytes. With a 16-character id and the UART's 180-byte data limit: 24 + 2 + 180 = **206 bytes** |
+| `0x03` | MSG | opaque, 0..226 bytes. Flag UNICAST set: one peer; clear: broadcast. The UART enforces 180 bytes |
 | `0x10`..`0x1F` | reserved for ranging | opaque, handed to `sw_ranging`. Named: `0x10` RANGE_POLL, `0x11` RANGE_RESP, `0x12` RANGE_FINAL, `0x13` RANGE_REPORT, `0x14` RANGE_SCHED (schedule / slot frame); the rest count as "other" |
 
 `seq`: ANNOUNCE, STATE and broadcast MSG share **one** per-sender counter (the broadcast stream), so a gap seen by a
@@ -148,8 +150,8 @@ duplicate); anything else is a resync (the sender restarted), no loss counted.
 Known limit: a sender that restarts while its seq is still below 8 has its first few frames treated as late/duplicate.
 
 Examples (swarm `0x5357`): ANNOUNCE `DRONE_1`, seq 0x0102, mesh time 0x01020304, TIME_VALID, 21 bytes:
-`57 53 01 01 02 02 01 04 03 02 01 00 00 07 44 52 4F 4E 45 5F 31`; STATE seq 3, age 40, blob `AA BB CC`, 12 bytes:
-`57 53 01 02 00 03 00 28 00 AA BB CC`.
+`57 53 02 01 02 02 01 07 44 52 4F 4E 45 5F 31 04 03 02 01 00 00`; STATE from id `A`, seq 3, age 40,
+blob `AA BB CC`, 14 bytes: `57 53 02 02 00 03 00 01 41 28 00 AA BB CC`.
 Decoding is total: any input of 0..250 bytes (and longer, rejected) gives a frame or an error code and never reads out
 of bounds (fuzzed, below). `decode` then `encode` reproduces every valid input byte for byte.
 
@@ -157,36 +159,48 @@ of bounds (fuzzed, below). `decode` then `encode` reproduces every valid input b
 
 Every tunable is in `sw_mesh_cfg_t`; the defaults and the valid ranges are macros at the top of
 `components/mesh/include/sw_mesh_cfg.h` and nowhere else; `sw_mesh_cfg_validate()` returns the first bad field.
-`channel` and `tx_power_qdbm` are only stored and validated; F3 applies them to the radio. F3 tunes the numbers on hardware.
+`channel` and `tx_power_dbm` are stored and validated; `mesh_esp` applies them to the radio (dBm × 4 at that boundary).
 
 | Field | Default (range) | Why |
 |---|---|---|
 | `channel` | 1 (1..13) | Spec Appendix A: a fixed channel at a band edge (1 or 13). ELRS hops over the whole band, so no channel avoids it; the edge keeps ESP-NOW off the middle. F3 measures 1 against 13 |
-| `tx_power_qdbm` | 32 = 8 dBm (8..84, units of `esp_wifi_set_max_tx_power`) | Reduced power for ELRS/GPS coexistence; a swarm flying indoors needs metres, not hundreds of metres. F3 finds the lowest power with clean links |
-| `swarm_id` | `0x5357` ("SW") | Frames of another swarm are dropped, so two test setups in one room do not mix |
-| `announce_ms` | 500 (50..60000) | Discovery within `2 x announce_ms` (tested); an ANNOUNCE is 14..30 payload bytes, so negligible airtime |
-| `peer_timeout_ms` | 2000 (`>= 2 x announce_ms`, at most 600000) | 4 announce periods: three announces in a row can be lost. Any valid frame refreshes last-seen, and state frames arrive at 10 Hz. A peer leaves when silent for MORE than this |
-| `state_rate_hz` | 10 (0..50; 0 = never) | The plan wants 10-20 Hz. 5 drones x 10 Hz x about 100 bytes is about 5 % of the channel |
-| `state_max_age_ms` | 500 (1..60000) | Five state periods. A state older than this is **not** re-broadcast and `state_stale_skips` counts it, so a drone whose Pi died stops advertising an old position (its announces go on) |
-| `tx_requires_id` | false | F1: an empty id still announces (the N1 draft wants silence with an empty id; this switch is for that) |
+| `tx_power_dbm` | 8 (2..20 dBm) | Reduced power for RF coexistence; the hardware driver quantises it (configured 8 dBm reads back as 7 dBm) |
+| `swarm_id` | `0x5357` ("SW") | Another swarm's frames are dropped |
+| `announce_ms` | 1000 (200..5000) | Contract §8.1; discovery within two announce periods |
+| `peer_timeout_ms` | 3000 (1000..10000, also `>= 2 x announce_ms`) | A peer becomes lost after MORE than this duration of silence; inconsistent settings are rejected atomically |
+| `state_hz` | 5 (1..10) | State transmit frequency and the receiver's per-peer delivery gate |
+| `state_max_age_ms` | 500 (100..5000) | Older Pi state stops broadcasting; announces continue |
+| `tx_requires_id` | true | Empty id means complete radio silence and `send`/`broadcast`/`set_state` return `E_NO_ID` |
 | `rssi_smooth_shift` | 2 (0..6) | `avg += (rssi - avg) / 4`; kept in 1/8 dB internally |
 | `seq_gap_max` / `seq_reorder_win` | 64 / 8 (win 0..31) | A forward jump up to 64 is loss, beyond it a sender restart (resync). 8 frames of reordering is tolerated (the window is a 32-bit bitmap per peer) |
-| `timebase_hold_ms` | 1000 (0..60000) | A cold-started lowest MAC waits two announce periods for a running swarm before it becomes the time origin |
+| `timebase_hold_ms` | 1000 (0..60000) | A cold-started lowest MAC waits one default announce period for a running swarm before it becomes the time origin |
 | `timebase_jump_ms` / `timebase_smooth_shift` | 100 / 2 | An offset error above 100 ms is adopted at once, a smaller one is smoothed by 1/4 per announce |
 
 Behaviour (all in `sw_mesh_tick`, safe at any cadence; at 100 ms or faster the rates are exact, a late tick sends at most
 one frame per due item and re-anchors the schedule, with no catch-up burst):
 * **announce** every `announce_ms` (the first tick announces), carrying the id, the mesh time and the TIME_VALID flag;
-* **state** every `1/state_rate_hz` while the last `set_state` is at most `state_max_age_ms` old; each `set_state`
+* **state** every `1/state_hz` while the last `set_state` is at most `state_max_age_ms` old; each `set_state`
   restarts the age; `set_state` with length 0 clears it;
 * a **peer table** of 16 entries (`SW_PEERS_MAX`, below the ESP-NOW limit of 20 unencrypted peers) with MAC, id,
   first/last seen, last and smoothed RSSI, rx frames, stream frames, lost, duplicates, late, resyncs, unicast tx ok/fail;
-* **join** on the first valid frame from a new MAC, **leave** after `peer_timeout_ms` of silence (a later frame is a new
-  join, with fresh statistics), **id changed** when the same MAC announces another id (also `""` to the first id), and
-  **dup id** when an ANNOUNCE carries an id that another MAC (or we) already use (the frames are still processed; the sink hears it once per (MAC, id) until that peer's id changes, it leaves, or our own id changes; `rx_dup_id` still counts every announce);
-* a full table ignores a new MAC and counts it (`rx_peers_full`); a live peer is never evicted; our own MAC is ignored;
-* `send(dst)` fails with `E_NO_PEER` for an unknown or left peer, `E_TOO_BIG` above 243 bytes; `broadcast` is part of the
-  broadcast stream; `on_send_status` feeds the per-peer unicast counters;
+* **join** on the first valid frame from a new MAC or a lost peer; **leave** after `peer_timeout_ms` of silence.
+  Lost entries remain listed, with state `lost`, until their slot is reused. A full table reuses the oldest lost entry;
+  active entries are never evicted;
+* **id changed** when the same MAC carries another id; held state from the old identity is discarded. Late stream
+  messages carrying an old identity are dropped, so a reordered packet cannot roll a peer's identity back;
+* **dup id** from another MAC using an active peer's id or our own id: ignored and reported once per (MAC, id).
+  A new MAC using a lost peer's id replaces that entry (board swap), with a join and no duplicate error;
+* received state is gated per peer by our own `state_hz`; inside the gate the newest state replaces the held state;
+* `send(dst)` rejects unknown/lost peers (`E_NO_PEER`), oversized blobs (`E_TOO_BIG`, above 226 bytes), missing own id
+  (`E_NO_ID`), and a full/ambiguous pending destination (`E_QUEUE_FULL`). A rejected call uses no sequence number;
+* every transmitted frame, including ANNOUNCE and STATE, occupies one of 24 static pending-status slots. Statuses
+  resolve a FIFO per destination. Each destination allows only **one in-flight frame**; further API calls return
+  `E_QUEUE_FULL` without transmitting. Internal ANNOUNCE/STATE collisions retry at the next tick, preserving their
+  cadence (10 ms ticks recommended). API messages alone emit `on_sent`: unicast success means MAC ACK; broadcast success
+  means transmitted. A failed status or 100 ms without a status produces `tx_fail` (at the next tick);
+* **missing callback recovery is fail closed:** all outstanding frames to an ambiguous destination fail once, and their
+  markers remain until all callbacks arrive. New traffic to that destination returns `E_QUEUE_FULL`; other destinations
+  continue. A permanently missing callback needs an engine/radio reset. Markers never expire into a newer message's ACK;
 * every dropped frame is counted by cause: own, bad length, swarm, version, type, payload, table full, duplicate, late.
 
 **Time base** (`sw_timebase`, nothing schedules with it yet): mesh time = local ms + offset. The reference is the live
@@ -196,7 +210,8 @@ time instead of resetting it); with nobody heard it becomes the origin after `ti
 leaves, the next lowest MAC becomes reference and keeps its offset (no jump on that node), the others follow its next
 announce, and everybody stays "synced" for one more timeout meanwhile. The offset is not corrected for the one-way
 latency, so a follower lags its reference by that latency (in the simulator with a 1-2 ms air: 2 ms spread over 5 nodes);
-the real figure is F3's measurement, and ranging needs hardware timestamps anyway.
+the real figure is F3's measurement, and ranging needs hardware timestamps anyway. `sw_mesh_time_offset_ms()` exposes
+the signed modular offset for UART status.
 
 ### Pin plan (UWB-ready; README only, no code)
 
@@ -207,7 +222,7 @@ WROVER variants use GPIO16/17 for PSRAM). The firmware itself uses UART0 on GPIO
 |---|---|---|
 | SPI SCK / MISO / MOSI (VSPI) | 18 / 19 / 23 | The native VSPI IO_MUX pins (full speed, not through the GPIO matrix); on both headers; none is a strapping pin |
 | CS | 4 | VSPI's default CS is GPIO5, a strapping pin (SDIO timing at boot), so CS moves. GPIO4 is not a strapping pin, is on both headers, is an input at reset with no boot signal. (It is an ADC2 pin, irrelevant for a digital CS) |
-| IRQ | 35 | Input only, which is all an IRQ needs; on both headers; no boot function. Input-only pins have **no internal pull**: fit an external pull-down (about 100 k) so the line is defined while the module is unpowered. GPIO34 is equivalent (the N1 draft names 34); one of them goes into the registry |
+| IRQ | 34 | Reserved in the approved contract and pin registry. Input only, no boot function, **no internal pull**: fit an external pull as required by the chosen UWB module |
 | RST | 27 | A plain output, not a strapping pin, floats as an input at reset (no boot signal), on both headers. UWB reset lines are usually open-drain: drive low, then release (open-drain mode or switch to input) |
 | UART2 TX / RX | 17 / 16 | The ESP-IDF default UART2 pins, free on WROOM (labelled TX2/RX2 on the DOIT board) |
 | spare | 25, 26 | Left free for a module WAKEUP / EXTON line if it has one |
@@ -224,18 +239,16 @@ unicast reaches only its target; broadcast reaches everyone; 10 Hz state, +-1 ov
 gives leave after the timeout, then a re-join; 20 % random loss measures 19.9 % (every link inside +-5 points); time base
 convergence and reference handover, with clocks that wrap. `test/test_mesh_fuzz.c`: 250 000 decoder inputs and 250 000
 `on_radio_rx` calls (random bytes, bit flips, truncation, extension) on exact-size heap blocks under ASan/UBSan, in about
-1 s. `make -C test coverage`: 99.8 % of the lines in `components/mesh/` (the one uncovered line is the "cannot
+1 s. `make -C test coverage`: 99.7–100 % of the lines in `components/mesh/` (the one uncovered line is the "cannot
 encode our own frame" guard in `tx_frame`, unreachable by construction).
 
 ### Open items for F2 and F3
 
-F2 (UART protocol v2, waits for the approved N1 contract):
-* map the sink events and the counters to JSON lines of at most 512 bytes (blobs need base64 or hex; the peer table and the
-  counter struct do not fit one line: page or split them);
-* apply the N1 deltas to the mesh (task F1b): contract defaults and ranges (`announce_ms` 1000, `peer_timeout_ms` 3000,
-  `state_hz` 5, dBm instead of quarter dBm), a sender id in every frame, silence with an empty id (`tx_requires_id`),
-  `dup_id` frames ignored, lost peers kept in the table, reserved ranging types as the contract numbers them, payload
-  limit 180, a per-peer latest-state slot with a rate gate.
+F1b (engine contract alignment): complete in code and host tests, including air v2, approved defaults/ranges,
+empty-id silence, duplicate rejection/board swaps, persistent lost peers, state gate, send results and time offset.
+
+F2 (UART protocol v2): map commands and sink events to the approved JSON contract with opaque JSON data objects,
+≤512-byte lines, a single UART writer, priority queue, OTA mesh pause, and simulator/compatibility/fuzz checks.
 
 F3a (ESP-IDF glue, code done; hardware measurements pending, see "ESP32 glue" below):
 * done: Wi-Fi/ESP-NOW bring-up with channel and TX power applied, the receive/send-status queue and the mesh task that

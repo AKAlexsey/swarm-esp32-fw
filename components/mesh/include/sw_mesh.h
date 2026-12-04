@@ -7,7 +7,8 @@
  * Time: all values are the HAL's local ms clock (wraps at 2^32; handled).
  * tick() is safe at any cadence (the engine only acts when something is due; same-ms repeats are harmless). A
  * cadence of 100 ms or faster keeps announce and state rates exact; a slower or late tick sends at most ONE frame
- * per due item and re-anchors the schedule (no catch-up burst). */
+ * per due item and re-anchors the schedule (no catch-up burst). A pending radio status defers same-destination
+ * traffic to the next tick; a 10 ms cadence keeps ANNOUNCE/STATE collisions below one state period. */
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
@@ -24,12 +25,17 @@ extern "C" {
 #endif
 
 typedef struct {
-    /* Send one frame. dst == NULL means broadcast. true = handed to the radio. For unicast, the final MAC-level
-     * result arrives later through sw_mesh_on_send_status(). */
+    /* Send one frame. dst == NULL means broadcast. true = handed to the radio. The final result (a unicast's MAC ACK, a
+     * broadcast's transmission) arrives later through sw_mesh_on_send_status(), once per frame, in send order. */
     bool     (*radio_send)(void *ctx, const uint8_t *dst, const uint8_t *buf, size_t len);
     uint32_t (*now_ms)(void *ctx);                         /* monotonic ms, wraps at 2^32 */
     void     (*own_mac)(void *ctx, uint8_t out[SW_MAC_LEN]);   /* read once, at init */
 } sw_mesh_hal_t;
+
+typedef enum {
+    SW_SENT_NONE = 0,    /* ok */
+    SW_SENT_TX_FAIL      /* no MAC ACK / not transmitted, or no radio status within SW_CFG_SENT_TIMEOUT_MS */
+} sw_sent_reason_t;
 
 /* Every callback is optional (NULL = ignore). Pointers are valid only during the call. */
 typedef struct {
@@ -50,6 +56,14 @@ typedef struct {
      * our own id changes. rx_dup_id still counts every ignored frame. A MAC that carries the id of a LOST peer is a board
      * swap, not a duplicate: it takes the entry over. */
     void (*on_dup_id)(void *ctx, const uint8_t src[SW_MAC_LEN], const char *id);
+    /* One frame per destination may be in flight, so a dropped callback cannot acknowledge a later message as this
+     * one. A blocked destination returns SW_MESH_E_QUEUE_FULL until that frame's callback (even after timeout).
+     * The result of a message sent through the API (sw_mesh_send / sw_mesh_broadcast that returned SW_MESH_OK), once per
+     * message, contract 8.1 `sent`: ok + unicast = the MAC-level ACK, ok + broadcast = transmitted. A failed status
+     * and no status within SW_CFG_SENT_TIMEOUT_MS (100 ms) are both reason SW_SENT_TX_FAIL. Never called for the engine's
+     * own frames (announce, state), and not for calls that fail at once (those return an error code). seq: the value
+     * sw_mesh_send / sw_mesh_broadcast gave back. */
+    void (*on_sent)(void *ctx, uint16_t seq, bool unicast, bool ok, sw_sent_reason_t reason);
 } sw_mesh_sink_t;
 
 typedef struct {
@@ -61,6 +75,9 @@ typedef struct {
     uint32_t rx_state_held;          /* peer STATEs that arrived inside the rate gate and were held */
     uint32_t rx_state_replaced;      /* held STATEs replaced by a newer one, never delivered (the gate's "older ones are dropped") */
     uint32_t tx_status_uni_ok, tx_status_uni_fail, tx_status_bcast_ok, tx_status_bcast_fail, tx_status_unknown;
+    uint32_t tx_status_nomatch;      /* a radio status with no frame waiting for it (late after a timeout, or never sent) */
+    uint32_t tx_status_timeout;      /* frames whose radio status did not arrive within SW_CFG_SENT_TIMEOUT_MS */
+    uint32_t tx_pend_full;           /* a frame (ours or the API's) refused because SW_CFG_PENDING_MAX statuses are awaited */
     /* rx */
     uint32_t rx_ok;                  /* valid frames processed (not counting full-table drops) */
     uint32_t rx_own;                 /* frames from our own MAC, ignored */
@@ -79,7 +96,8 @@ typedef enum {
     SW_MESH_E_NO_PEER,   /* unicast to a MAC that is not an ACTIVE peer (unknown, or lost) */
     SW_MESH_E_TOO_BIG,
     SW_MESH_E_NO_ID,     /* tx_requires_id and our id is empty (contract 8.3: the Pi sees bad_arg, field "id") */
-    SW_MESH_E_RADIO      /* radio_send returned false */
+    SW_MESH_E_RADIO,     /* radio_send returned false (contract reason tx_fail) */
+    SW_MESH_E_QUEUE_FULL /* pending slots full, or dst has an outstanding status (contract reason queue_full) */
 } sw_mesh_err_t;
 
 typedef struct {
@@ -98,6 +116,16 @@ typedef struct {
     uint8_t  data[SW_AIR_STATE_MAX];
 } sw_state_hold_t;
 
+/* a frame handed to the radio, waiting for its send status (a FIFO: ESP-NOW reports in send order) */
+typedef struct {
+    uint8_t  dst[SW_MAC_LEN];        /* ff:ff:ff:ff:ff:ff for a broadcast */
+    uint32_t sent_ms;
+    uint16_t seq;
+    bool     api;                    /* sent through sw_mesh_send / sw_mesh_broadcast: the sink wants the result */
+    bool     unicast;
+    bool     expired;                /* failed/ambiguous: retained until its callback; blocks new sends to dst */
+} sw_pend_t;
+
 typedef struct {
     const sw_mesh_hal_t  *hal;
     void                 *hctx;
@@ -110,6 +138,8 @@ typedef struct {
     sw_dup_t              dup[SW_CFG_DUP_TRACK];   /* reported duplicate (MAC, id) pairs */
     uint8_t               dup_next;
     sw_state_hold_t       hold[SW_PEERS_MAX];
+    sw_pend_t             pend[SW_CFG_PENDING_MAX];
+    uint8_t               pend_n;
     sw_timebase_t         tb;
     sw_ranging_t          ranging;
     uint16_t              bseq;          /* broadcast-stream sequence (announce, state, broadcast msg) */
@@ -133,7 +163,7 @@ const sw_mesh_cfg_t *sw_mesh_config(const sw_mesh_t *m);
 
 /* From the radio's receive callback. rssi in dBm. Never trusts len or content. */
 void sw_mesh_on_radio_rx(sw_mesh_t *m, const uint8_t src[SW_MAC_LEN], int8_t rssi, const uint8_t *buf, size_t len);
-/* From the radio's send-status callback: the MAC-level result of a frame sent to dst (broadcast MAC: counted only). */
+/* From the radio's send-status callback: the MAC-level result of a frame sent to dst (broadcast MAC: transmission result). */
 void sw_mesh_on_send_status(sw_mesh_t *m, const uint8_t dst[SW_MAC_LEN], bool ok);
 void sw_mesh_tick(sw_mesh_t *m);
 
@@ -146,9 +176,11 @@ const char *sw_mesh_get_id(const sw_mesh_t *m);
 sw_mesh_err_t sw_mesh_set_state(sw_mesh_t *m, const uint8_t *blob, size_t len);
 bool sw_mesh_state_fresh(const sw_mesh_t *m);          /* a state exists and is not older than state_max_age_ms */
 
-/* Unicast to a live peer. seq_out (may be NULL) gets the unicast counter value the frame carries. */
+/* Unicast to an ACTIVE peer. seq_out (may be NULL) gets the unicast counter value the frame carries, only on
+ * SW_MESH_OK; then exactly one on_sent follows (the MAC ACK result), within SW_CFG_SENT_TIMEOUT_MS + one tick. Any other
+ * return value is final: nothing was sent, no seq was used, no on_sent. */
 sw_mesh_err_t sw_mesh_send(sw_mesh_t *m, const uint8_t dst[SW_MAC_LEN], const uint8_t *payload, size_t len, uint16_t *seq_out);
-/* Broadcast message (part of the broadcast stream). */
+/* Broadcast message (part of the broadcast stream). Same result rules as sw_mesh_send (on_sent: transmitted or not). */
 sw_mesh_err_t sw_mesh_broadcast(sw_mesh_t *m, const uint8_t *payload, size_t len, uint16_t *seq_out);
 
 /* Peer table read API. Entries are ACTIVE or LOST (sw_peer_t.state); a lost peer stays listed until a new peer needs the
@@ -163,8 +195,12 @@ uint32_t sw_mesh_peer_age_ms(const sw_mesh_t *m, const sw_peer_t *p);           
 const sw_mesh_counters_t *sw_mesh_counters(const sw_mesh_t *m);
 void sw_mesh_counters_clear(sw_mesh_t *m);
 
+/* the seq the next unicast / broadcast message will carry (for reporting a refused send) */
+uint16_t sw_mesh_next_seq(const sw_mesh_t *m, bool unicast);
+
 /* time base */
 uint32_t sw_mesh_time_now(const sw_mesh_t *m);
+int32_t sw_mesh_time_offset_ms(const sw_mesh_t *m);  /* mesh time minus local time, signed modular ms */
 bool sw_mesh_time_synced(const sw_mesh_t *m);
 const uint8_t *sw_mesh_time_reference(const sw_mesh_t *m);
 const sw_ranging_t *sw_mesh_ranging(const sw_mesh_t *m);

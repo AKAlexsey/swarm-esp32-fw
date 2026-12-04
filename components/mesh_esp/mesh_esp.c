@@ -200,7 +200,14 @@ static void s_dup(void *c, const uint8_t src[SW_MAC_LEN], const char *id)
     }
 }
 
-static const sw_mesh_sink_t k_sink = {s_join, s_leave, s_id, s_msg, s_state, s_dup};
+static void s_sent(void *c, uint16_t seq, bool uni, bool ok, sw_sent_reason_t reason)
+{
+    (void)c;
+    if (s_hooks.sink != NULL && s_hooks.sink->on_sent != NULL) {
+        s_hooks.sink->on_sent(s_hooks.sink_ctx, seq, uni, ok, reason);
+    }
+}
+static const sw_mesh_sink_t k_sink = {s_join, s_leave, s_id, s_msg, s_state, s_dup, s_sent};
 
 /* ------------------------------------------------------------------ Wi-Fi task callbacks: copy, enqueue, return */
 

@@ -226,7 +226,7 @@ static void d_state(void *c, const uint8_t src[SW_MAC_LEN], uint16_t age, const 
     }
 }
 
-static const sw_mesh_sink_t k_dbg_sink = {d_join, d_leave, d_id, d_msg, d_state, d_dup};
+static const sw_mesh_sink_t k_dbg_sink = {d_join, d_leave, d_id, d_msg, d_state, d_dup, NULL};
 
 /* ------------------------------------------------------------------ dbg_state hold + 1 Hz dbg_status (mesh task) */
 

@@ -51,8 +51,6 @@ extern "C" {
 /* send results (sw_mesh_sink_t.on_sent) */
 #define SW_CFG_PENDING_MAX          24         /* frames handed to the radio whose send status is still awaited */
 #define SW_CFG_SENT_TIMEOUT_MS      100        /* contract 8.1: no radio status after this long -> reported as tx_fail */
-#define SW_CFG_PENDING_GRACE_MS     400        /* a timed-out entry is kept this much longer, so a late status is not
-                                                  mistaken for the next frame's */
 #define SW_CFG_DUP_TRACK            8          /* (MAC, id) duplicate reports remembered, oldest forgotten first */
 
 typedef struct {

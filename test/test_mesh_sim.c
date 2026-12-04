@@ -168,7 +168,7 @@ static void scenario_state(void)
     for (int i = 1; i < 5; i++) {
         CHECK(a.node[i].states_from[0] >= 99 && a.node[i].states_from[0] <= 101);
         CHECK_INT(a.node[i].states, a.node[i].states_from[0]);   /* only node 0 sends state */
-        CHECK(a.node[i].last_state_age <= 50);                   /* age stamped by the sender */
+        CHECK(a.node[i].last_state_age <= 70);                   /* feeder50ms + one serialization tick + receiver gate tick */
     }
     CHECK_INT(a.node[1].last_state_len, 8);
 
@@ -457,10 +457,59 @@ static void scenario_misc(void)
     CHECK_INT(sw_mesh_peer_active_count(&a.node[0].m), 0);
 }
 
+static void scenario_sent_results(void)
+{
+    sim_air_t a;
+    make(&a, 3, 31);
+    start(&a);
+    sim_run(&a, 1020, 10);
+    uint16_t seq;
+    static const uint8_t data[] = "{}";
+    CHECK_INT(sw_mesh_send(&a.node[0].m, a.node[1].mac, data, 2, &seq), SW_MESH_OK);
+    sim_run(&a, 10, 10);
+    CHECK_INT(a.node[0].sent_ok, 1);
+    CHECK_INT(a.node[0].last_sent_seq, seq);
+    CHECK(a.node[0].last_sent_uni);
+    CHECK_INT(a.node[0].last_sent_reason, SW_SENT_NONE);
+    CHECK_INT(sw_mesh_broadcast(&a.node[0].m, data, 2, &seq), SW_MESH_OK);
+    sim_run(&a, 10, 10);
+    CHECK_INT(a.node[0].sent_ok, 2);
+    CHECK_INT(a.node[0].last_sent_seq, seq);
+    CHECK(!a.node[0].last_sent_uni);
+    CHECK_INT(a.node[1].msgs_bcast, 1);
+    CHECK_INT(a.node[2].msgs_bcast, 1);
+
+    /* No MAC ACK (receiver off) is different from a missing radio callback. Both produce one tx_fail. */
+    a.node[1].down = true;
+    CHECK_INT(sw_mesh_send(&a.node[0].m, a.node[1].mac, data, 2, &seq), SW_MESH_OK);
+    sim_run(&a, 10, 10);
+    CHECK_INT(a.node[0].sent_fail, 1);
+    CHECK_INT(a.node[0].last_sent_seq, seq);
+    CHECK_INT(a.node[0].last_sent_reason, SW_SENT_TX_FAIL);
+    a.node[1].down = false;
+    a.drop_status[0] = true;
+    CHECK_INT(sw_mesh_send(&a.node[0].m, a.node[1].mac, data, 2, &seq), SW_MESH_OK);
+    sim_run(&a, 90, 10);
+    CHECK_INT(a.node[0].sent_fail, 1);
+    sim_run(&a, 10, 10);
+    CHECK_INT(a.node[0].sent_fail, 2);
+    CHECK_INT(a.node[0].last_sent_seq, seq);
+    CHECK_INT(a.node[0].last_sent_reason, SW_SENT_TX_FAIL);
+    CHECK_INT(sw_mesh_send(&a.node[0].m, a.node[1].mac, data, 2, NULL), SW_MESH_E_QUEUE_FULL);
+    a.drop_status[0] = false;
+    CHECK_INT(sw_mesh_send(&a.node[0].m, a.node[2].mac, data, 2, NULL), SW_MESH_OK);
+    sim_run(&a, 20, 10);
+    CHECK_INT(a.node[0].sent_ok, 3); /* unaffected destination continues normally */
+    sim_run(&a, 600, 10);
+    CHECK_INT(a.node[0].sent_fail, 2); /* no repeated result, and no unsafe timeout-based recovery */
+    CHECK_INT(sw_mesh_send(&a.node[0].m, a.node[1].mac, data, 2, NULL), SW_MESH_E_QUEUE_FULL);
+}
+
 void test_mesh_sim(void)
 {
     scenario_discovery();
     scenario_routing();
+    scenario_sent_results();
     scenario_state();
     scenario_state_gate();
     scenario_reset();

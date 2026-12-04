@@ -201,7 +201,15 @@ static void z_state(void *c, const uint8_t *src, uint16_t a, const uint8_t *b, s
     touch(b, n);
 }
 static void z_dup(void *c, const uint8_t *src, const char *id) { fz_t *z = c; z->events++; (void)src; CHECK(sw_air_id_valid(id)); }
-static const sw_mesh_sink_t ZSINK = {z_join, z_leave, z_id, z_msg, z_state, z_dup};
+static void z_sent(void *c, uint16_t seq, bool uni, bool ok, sw_sent_reason_t reason)
+{
+    fz_t *z = c;
+    z->events++;
+    (void)seq;
+    (void)uni;
+    CHECK_INT(reason, ok ? SW_SENT_NONE : SW_SENT_TX_FAIL);
+}
+static const sw_mesh_sink_t ZSINK = {z_join, z_leave, z_id, z_msg, z_state, z_dup, z_sent};
 
 static void check_table(const sw_mesh_t *m)
 {
@@ -226,6 +234,8 @@ static void check_table(const sw_mesh_t *m)
     CHECK_INT(used, m->peers.count);
     CHECK_INT(active, m->peers.active);
     CHECK(m->peers.count <= SW_PEERS_MAX);
+    CHECK(m->pend_n <= SW_CFG_PENDING_MAX);
+    CHECK_INT(sw_mesh_time_now(m) - z_now(m->hctx), (uint32_t)sw_mesh_time_offset_ms(m));
     CHECK_INT(sw_mesh_peer_total(m), used);
     CHECK_INT(sw_mesh_peer_active_count(m), active);
     for (unsigned i = 0; i < used; i++) {
