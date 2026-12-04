@@ -37,6 +37,8 @@ typedef struct {
     bool         b;     /* SW_MJ_BOOL */
     const char  *s;     /* SW_MJ_STR: NUL-terminated, unescaped */
     size_t       slen;
+    const char  *raw;    /* exact serialized value in the input; valid while that input lives */
+    size_t       raw_len;
 } sw_mj_field_t;
 
 typedef struct {

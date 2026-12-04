@@ -7,6 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "sw_mesh.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -44,6 +46,28 @@ int sw_fmt_ota_nak(char *buf, size_t cap, uint32_t seq, const char *reason, int6
 int sw_fmt_ota_ok(char *buf, size_t cap, int64_t rid);
 int sw_fmt_ota_aborted(char *buf, size_t cap, int64_t rid);
 int sw_fmt_ota_confirmed(char *buf, size_t cap, int64_t rid);
+
+/* Mesh writers receive validated identifiers and opaque JSON objects. The UART adapter validates received objects
+ * again, including physical-line framing, before these raw serialized bytes may be embedded. */
+int sw_fmt_mesh_config(char *buf, size_t cap, const sw_mesh_cfg_t *cfg, int power_dbm, int64_t rid);
+int sw_fmt_sent(char *buf, size_t cap, uint16_t seq, bool ok, const char *reason, int64_t rid);
+int sw_fmt_mesh_packet(char *buf, size_t cap, bool state, const char *id, const char *mac, int rssi,
+                       uint16_t seq_or_age, const uint8_t *data, size_t len);
+int sw_fmt_peer(char *buf, size_t cap, const char *id, const char *mac, bool joined);
+int sw_fmt_dup_id(char *buf, size_t cap, const char *id, const char *mac);
+/* `peers`: one or more lines (see sw_fmt.c). begin, then call _line until _done; every line is at most `cap` (512) bytes.
+ * _line returns the length, or -1 if not even one entry fits in cap. */
+typedef struct {
+    uint8_t order[SW_PEERS_MAX];   /* peer table indexes: active first, then lost, each most recently heard first */
+    uint8_t n, next;
+    bool    started;               /* at least one line was written (an empty table still writes one) */
+} sw_peers_view_t;
+void sw_fmt_peers_begin(sw_peers_view_t *v, const sw_mesh_t *mesh);
+int sw_fmt_peers_line(char *buf, size_t cap, const sw_mesh_t *mesh, sw_peers_view_t *v, int64_t rid);
+bool sw_fmt_peers_done(const sw_peers_view_t *v);
+int sw_fmt_status(char *buf, size_t cap, const sw_mesh_t *mesh, uint32_t uart_drops,
+                   int power_dbm, uint32_t uptime_ms, int64_t rid);
+void sw_fmt_mac(char out[18], const uint8_t mac[SW_MAC_LEN]);
 
 #ifdef __cplusplus
 }

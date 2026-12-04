@@ -13,6 +13,11 @@ static const struct { const char *name; sw_cmd_kind_t kind; } k_cmds[] = {
     { "ota_end", SW_CMD_OTA_END },
     { "ota_abort", SW_CMD_OTA_ABORT },
     { "ota_confirm", SW_CMD_OTA_CONFIRM },
+    { "mesh_config", SW_CMD_MESH_CONFIG },
+    { "send", SW_CMD_SEND },
+    { "set_state", SW_CMD_SET_STATE },
+    { "peers", SW_CMD_PEERS },
+    { "status", SW_CMD_STATUS },
 };
 
 const char *sw_perr_reason(sw_perr_kind_t k)
@@ -23,6 +28,16 @@ const char *sw_perr_reason(sw_perr_kind_t k)
     case SW_PERR_BAD_ARG: return "bad_arg";
     default: return "";
     }
+}
+
+const char *sw_cmd_name(sw_cmd_kind_t k)
+{
+    for (size_t i = 0; i < sizeof k_cmds / sizeof k_cmds[0]; i++) {
+        if (k_cmds[i].kind == k) {
+            return k_cmds[i].name;
+        }
+    }
+    return "";
 }
 
 static sw_perr_kind_t fail_arg(sw_perr_t *err, const char *name, const char *field)
@@ -95,6 +110,52 @@ sw_perr_kind_t sw_cmd_parse(sw_mj_doc_t *doc, const char *line, size_t len, sw_c
             return fail_arg(err, name, "id");
         }
         strcpy(out->id, id->s);   /* validated: <= 16 chars */
+        break;
+    }
+    case SW_CMD_MESH_CONFIG: {
+        static const struct { const char *key; int64_t lo, hi; uint8_t bit; } fields[] = {
+            {"channel", SW_CFG_CHANNEL_MIN, SW_CFG_CHANNEL_MAX, SW_MESH_CFG_CHANNEL},
+            {"tx_power_dbm", SW_CFG_TXPOWER_MIN, SW_CFG_TXPOWER_MAX, SW_MESH_CFG_POWER},
+            {"state_hz", SW_CFG_STATE_HZ_MIN, SW_CFG_STATE_HZ_MAX, SW_MESH_CFG_HZ},
+            {"state_max_age_ms", SW_CFG_STATE_AGE_MS_MIN, SW_CFG_STATE_AGE_MS_MAX, SW_MESH_CFG_AGE},
+            {"peer_timeout_ms", SW_CFG_TIMEOUT_MS_MIN, SW_CFG_TIMEOUT_MS_MAX, SW_MESH_CFG_TIMEOUT},
+            {"announce_ms", SW_CFG_ANNOUNCE_MS_MIN, SW_CFG_ANNOUNCE_MS_MAX, SW_MESH_CFG_ANNOUNCE},
+        };
+        for (size_t j = 0; j < sizeof fields / sizeof fields[0]; j++) {
+            const sw_mj_field_t *f = sw_mj_find(doc, fields[j].key);
+            if (f == NULL) continue;
+            if (f->type != SW_MJ_INT || f->ovf || f->i < fields[j].lo || f->i > fields[j].hi) {
+                return fail_arg(err, name, fields[j].key);
+            }
+            out->mesh_mask |= fields[j].bit;
+            switch (fields[j].bit) {
+            case SW_MESH_CFG_CHANNEL: out->mesh.channel = (uint8_t)f->i; break;
+            case SW_MESH_CFG_POWER: out->mesh.tx_power_dbm = (uint8_t)f->i; break;
+            case SW_MESH_CFG_HZ: out->mesh.state_hz = (uint8_t)f->i; break;
+            case SW_MESH_CFG_AGE: out->mesh.state_max_age_ms = (uint32_t)f->i; break;
+            case SW_MESH_CFG_TIMEOUT: out->mesh.peer_timeout_ms = (uint32_t)f->i; break;
+            case SW_MESH_CFG_ANNOUNCE: out->mesh.announce_ms = (uint32_t)f->i; break;
+            default: break;
+            }
+        }
+        break;
+    }
+    case SW_CMD_SEND:
+    case SW_CMD_SET_STATE: {
+        if (kind == SW_CMD_SEND) {
+            const sw_mj_field_t *to = need(doc, "to", SW_MJ_STR);
+            if (to == NULL || (strcmp(to->s, "*") != 0 && (to->slen == 0 || !sw_air_id_valid(to->s)))) {
+                return fail_arg(err, name, "to");
+            }
+            strcpy(out->to, to->s);
+        }
+        const sw_mj_field_t *data = need(doc, "data", SW_MJ_OBJ);
+        if (data == NULL) return fail_arg(err, name, "data");
+        /* The bytes are forwarded as they are and later embedded in a line on another drone's UART: they must stay on
+         * one physical line. The line splitter removes '\n' and one trailing '\r', so only an inner '\r' can remain. */
+        if (memchr(data->raw, '\r', data->raw_len) != NULL) return fail_arg(err, name, "data");
+        out->data_len = data->raw_len;
+        if (out->data_len <= sizeof out->data) memcpy(out->data, data->raw, out->data_len);
         break;
     }
     case SW_CMD_OTA_BEGIN: {

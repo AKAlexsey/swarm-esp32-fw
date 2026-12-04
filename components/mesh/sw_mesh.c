@@ -623,6 +623,11 @@ void sw_mesh_counters_clear(sw_mesh_t *m)
     memset(&m->cnt, 0, sizeof m->cnt);
 }
 
+uint32_t sw_mesh_now_ms(const sw_mesh_t *m)
+{
+    return now(m);
+}
+
 uint32_t sw_mesh_time_now(const sw_mesh_t *m)
 {
     return sw_timebase_now(&m->tb, now(m));

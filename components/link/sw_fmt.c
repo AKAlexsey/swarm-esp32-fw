@@ -112,7 +112,8 @@ static int jw_end(jw_t *w)
 
 static void ident_fields(jw_t *w, const sw_ident_t *id)
 {
-    jw_key(w, "proto"); jw_i64(w, 1);
+    jw_key(w, "proto"); jw_i64(w, 2);
+    jw_key(w, "caps"); jw_raw(w, "[\"ota\",\"mesh\"]");
     jw_key(w, "fw");  jw_str(w, id->fw, 0);
     jw_key(w, "sha256"); jw_str(w, id->sha256, 0);
     jw_key(w, "id"); jw_str(w, id->id, 0);
@@ -222,5 +223,200 @@ int sw_fmt_ota_nak(char *buf, size_t cap, uint32_t seq, const char *reason, int6
     if (expect >= 0) {
         jw_key(&w, "expect"); jw_i64(&w, expect);
     }
+    return jw_end(&w);
+}
+
+
+void sw_fmt_mac(char out[18], const uint8_t mac[SW_MAC_LEN])
+{
+    static const char hex[] = "0123456789ABCDEF";
+    for (unsigned i = 0; i < SW_MAC_LEN; i++) {
+        out[3 * i] = hex[mac[i] >> 4];
+        out[3 * i + 1] = hex[mac[i] & 15];
+        out[3 * i + 2] = i == SW_MAC_LEN - 1 ? '\0' : ':';
+    }
+}
+
+static void jw_knum(jw_t *w, const char *name, int64_t value)
+{
+    jw_key(w, name);
+    jw_i64(w, value);
+}
+
+int sw_fmt_mesh_config(char *buf, size_t cap, const sw_mesh_cfg_t *cfg, int power_dbm, int64_t rid)
+{
+    jw_t w; jw_init(&w, buf, cap);
+    jw_start(&w, "mesh_config");
+    jw_knum(&w, "channel", cfg->channel);
+    jw_knum(&w, "tx_power_dbm", power_dbm);
+    jw_knum(&w, "state_hz", cfg->state_hz);
+    jw_knum(&w, "state_max_age_ms", cfg->state_max_age_ms);
+    jw_knum(&w, "peer_timeout_ms", cfg->peer_timeout_ms);
+    jw_knum(&w, "announce_ms", cfg->announce_ms);
+    jw_rid(&w, rid);
+    return jw_end(&w);
+}
+
+int sw_fmt_sent(char *buf, size_t cap, uint16_t seq, bool ok, const char *reason, int64_t rid)
+{
+    jw_t w; jw_init(&w, buf, cap);
+    jw_start(&w, "sent");
+    jw_knum(&w, "seq", seq);
+    jw_key(&w, "ok"); jw_raw(&w, ok ? "true" : "false");
+    jw_key(&w, "reason");
+    if (reason == NULL) jw_raw(&w, "null"); else jw_str(&w, reason, 0);
+    jw_rid(&w, rid);
+    return jw_end(&w);
+}
+
+int sw_fmt_mesh_packet(char *buf, size_t cap, bool state, const char *id, const char *mac, int rssi,
+                       uint16_t seq_or_age, const uint8_t *data, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        if (data[i] == '\n' || data[i] == '\r' || data[i] == 0) return -1;   /* never embed a line break or a NUL */
+    }
+    jw_t w; jw_init(&w, buf, cap);
+    jw_start(&w, state ? "peer_state" : "rx");
+    jw_key(&w, "from"); jw_str(&w, id, 0);
+    jw_key(&w, "mac"); jw_str(&w, mac, 0);
+    jw_knum(&w, "rssi", rssi);
+    jw_knum(&w, state ? "age_ms" : "seq", seq_or_age);
+    jw_key(&w, "data");
+    for (size_t i = 0; i < len; i++) jw_ch(&w, (char)data[i]);
+    return jw_end(&w);
+}
+
+int sw_fmt_peer(char *buf, size_t cap, const char *id, const char *mac, bool joined)
+{
+    jw_t w; jw_init(&w, buf, cap);
+    jw_start(&w, "peer");
+    jw_key(&w, "from"); jw_str(&w, id, 0);
+    jw_key(&w, "mac"); jw_str(&w, mac, 0);
+    jw_key(&w, "state"); jw_str(&w, joined ? "joined" : "lost", 0);
+    return jw_end(&w);
+}
+
+int sw_fmt_dup_id(char *buf, size_t cap, const char *id, const char *mac)
+{
+    jw_t w; jw_init(&w, buf, cap);
+    jw_start(&w, "error");
+    jw_key(&w, "reason"); jw_str(&w, "dup_id", 0);
+    jw_key(&w, "id"); jw_str(&w, id, 0);
+    jw_key(&w, "mac"); jw_str(&w, mac, 0);
+    return jw_end(&w);
+}
+
+/* ---- `peers` reply. Contract 8.1 shows ONE line, but one line holds at most 512 bytes and the table has up to 16 entries
+ * (about 107 bytes each with a 16-character id), so a long table is split over several lines (architect decision A,
+ * 2026-12-04; the contract owner may still change it, which is why everything about it is in these three functions).
+ * Every line is {"evt":"peers","peers":[...]} + "more":true on every line but the last + the rid. Active peers
+ * come first, then lost ones, each group most recently heard first. A table that fits in one line produces exactly the
+ * contract's line. */
+
+static unsigned digits(int64_t v)
+{
+    unsigned n = 1;
+    for (; v >= 10; v /= 10) n++;
+    return n;
+}
+
+static void jw_bytes(jw_t *w, const char *s, size_t n)
+{
+    if (w->ovf || w->len + n > w->cap) {
+        w->ovf = true;
+        return;
+    }
+    memcpy(w->buf + w->len, s, n);
+    w->len += n;
+}
+
+void sw_fmt_peers_begin(sw_peers_view_t *v, const sw_mesh_t *mesh)
+{
+    unsigned total = sw_mesh_peer_total(mesh);
+    uint32_t age[SW_PEERS_MAX];
+    v->n = 0;
+    v->next = 0;
+    v->started = false;
+    for (unsigned i = 0; i < total && i < SW_PEERS_MAX; i++) {
+        const sw_peer_t *p = sw_mesh_peer_at(mesh, i);
+        if (p == NULL) continue;
+        uint32_t a = sw_mesh_peer_age_ms(mesh, p);
+        unsigned at = v->n++;
+        /* insertion sort: active before lost, then the smallest age (most recently heard) first */
+        while (at > 0) {
+            const sw_peer_t *q = sw_mesh_peer_at(mesh, v->order[at - 1]);
+            bool before = (p->state == SW_PEER_ACTIVE && q->state != SW_PEER_ACTIVE) ||
+                          (p->state == q->state && a < age[at - 1]);
+            if (!before) break;
+            v->order[at] = v->order[at - 1];
+            age[at] = age[at - 1];
+            at--;
+        }
+        v->order[at] = (uint8_t)i;
+        age[at] = a;
+    }
+}
+
+bool sw_fmt_peers_done(const sw_peers_view_t *v)
+{
+    return v->started && v->next >= v->n;
+}
+
+int sw_fmt_peers_line(char *buf, size_t cap, const sw_mesh_t *mesh, sw_peers_view_t *v, int64_t rid)
+{
+    /* what always follows the entries: ']' + (',"more":true') + (',"rid":N') + '}' '\n' */
+    size_t tail = 1 + strlen(",\"more\":true") + 2 + (rid >= 0 ? strlen(",\"rid\":") + digits(rid) : 0);
+    jw_t w; jw_init(&w, buf, cap);
+    jw_start(&w, "peers");
+    jw_key(&w, "peers"); jw_ch(&w, '[');
+    unsigned count = 0;
+    while (v->next < v->n) {
+        const sw_peer_t *p = sw_mesh_peer_at(mesh, v->order[v->next]);
+        char mac[18]; sw_fmt_mac(mac, p->mac);
+        char tmp[128];
+        jw_t e; jw_init(&e, tmp, sizeof tmp);
+        jw_raw(&e, "{\"id\":"); jw_str(&e, p->id, 0);
+        jw_key(&e, "mac"); jw_str(&e, mac, 0);
+        jw_knum(&e, "rssi", p->rssi_avg);
+        jw_knum(&e, "last_seen_ms", sw_mesh_peer_age_ms(mesh, p));
+        jw_key(&e, "state"); jw_str(&e, p->state == SW_PEER_ACTIVE ? "active" : "lost", 0);
+        jw_ch(&e, '}');
+        if (e.ovf) return -1;                              /* cannot happen: an entry is at most 107 bytes */
+        size_t sep = count != 0 ? 1 : 0;
+        if (w.ovf || w.len + sep + e.len + tail > cap) {
+            if (count == 0) return -1;                     /* not even one entry fits: the caller's buffer is too small */
+            break;
+        }
+        if (sep) jw_ch(&w, ',');
+        jw_bytes(&w, tmp, e.len);
+        count++;
+        v->next++;
+    }
+    jw_ch(&w, ']');
+    if (v->next < v->n) {
+        jw_key(&w, "more"); jw_raw(&w, "true");
+    }
+    jw_rid(&w, rid);
+    v->started = true;
+    return jw_end(&w);
+}
+
+int sw_fmt_status(char *buf, size_t cap, const sw_mesh_t *mesh, uint32_t uart_drops,
+                   int power_dbm, uint32_t uptime_ms, int64_t rid)
+{
+    const sw_mesh_counters_t *c = sw_mesh_counters(mesh);
+    jw_t w; jw_init(&w, buf, cap);
+    jw_start(&w, "status");
+    jw_knum(&w, "peers", sw_mesh_peer_active_count(mesh));
+    jw_knum(&w, "tx_ok", (uint64_t)c->tx_status_uni_ok + c->tx_status_bcast_ok);
+    jw_knum(&w, "tx_fail", (uint64_t)c->tx_status_uni_fail + c->tx_status_bcast_fail + c->tx_radio_fail + c->tx_status_timeout);
+    jw_knum(&w, "rx", c->rx_ok);
+    jw_knum(&w, "uart_drops", uart_drops);
+    jw_knum(&w, "state_stale", c->state_stale_skips);
+    jw_knum(&w, "channel", sw_mesh_config(mesh)->channel);
+    jw_knum(&w, "tx_power_dbm", power_dbm);
+    jw_knum(&w, "uptime_ms", uptime_ms);
+    jw_knum(&w, "time_offset_ms", sw_mesh_time_offset_ms(mesh));
+    jw_rid(&w, rid);
     return jw_end(&w);
 }

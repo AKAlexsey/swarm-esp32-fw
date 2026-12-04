@@ -10,9 +10,17 @@ static void send_line(sw_session_t *s, int n)
 }
 
 /* Leave OTA mode: reply has already been queued; wait for it, then go back to 115200 and normal parsing. */
+static void mesh_pause(sw_session_t *s, bool paused)
+{
+    if (s->mesh != NULL && s->mesh->pause != NULL) {
+        s->mesh->pause(s->mctx, paused);
+    }
+}
+
 static void ota_leave_link(sw_session_t *s)
 {
     s->ota_active = false;
+    mesh_pause(s, false);
     s->hal->tx_drain(s->hctx);
     if (s->cur_baud != SW_BAUD_DEFAULT) {
         s->hal->set_baud(s->hctx, SW_BAUD_DEFAULT);
@@ -38,6 +46,7 @@ static void ota_timeout(sw_session_t *s)
 {
     s->hal->ota_abort(s->hctx);
     s->ota_active = false;
+    mesh_pause(s, false);
     s->hal->tx_drain(s->hctx);
     if (s->cur_baud != SW_BAUD_DEFAULT) {
         s->hal->set_baud(s->hctx, SW_BAUD_DEFAULT);
@@ -90,6 +99,7 @@ static void handle_begin(sw_session_t *s, const sw_cmd_t *c)
     strcpy(s->sha_expect, c->sha256);
     sw_otl_start(&s->xfer, p.size, p.chunk);
     s->ota_active = true;
+    mesh_pause(s, true);                /* before ota_ready: nothing from the mesh may follow it, at any baud */
 
     /* reply at the current baud, wait for it to leave the FIFO, then switch */
     send_line(s, sw_fmt_ota_ready(s->out, sizeof s->out, p.baud, p.chunk, c->rid));
@@ -133,6 +143,14 @@ static void handle_end(sw_session_t *s, const sw_cmd_t *c)
     h->reboot(s->hctx);
 }
 
+/* Contract 8.2a: during an OTA every mesh command gets `busy`. Without a mesh (no radio, queue full) it does too. */
+static void handle_mesh(sw_session_t *s, const sw_cmd_t *c)
+{
+    if (s->ota_active || s->mesh == NULL || s->mesh->cmd == NULL || !s->mesh->cmd(s->mctx, c)) {
+        send_line(s, sw_fmt_error(s->out, sizeof s->out, "busy", sw_cmd_name(c->kind), NULL, c->rid));
+    }
+}
+
 static void handle_cmd(sw_session_t *s, const sw_cmd_t *c)
 {
     const sw_hal_t *h = s->hal;
@@ -174,6 +192,13 @@ static void handle_cmd(sw_session_t *s, const sw_cmd_t *c)
         }
         send_line(s, sw_fmt_ota_aborted(s->out, sizeof s->out, c->rid));
         ota_leave_link(s);
+        break;
+    case SW_CMD_MESH_CONFIG:
+    case SW_CMD_SEND:
+    case SW_CMD_SET_STATE:
+    case SW_CMD_PEERS:
+    case SW_CMD_STATUS:
+        handle_mesh(s, c);
         break;
     case SW_CMD_OTA_CONFIRM:
         if (h->ota_pending(s->hctx) && !h->confirm(s->hctx)) {
@@ -263,6 +288,12 @@ void sw_session_init(sw_session_t *s, const sw_hal_t *hal, void *hctx)
     s->hctx = hctx;
     s->cur_baud = SW_BAUD_DEFAULT;
     sw_lp_init(&s->lp, &k_cb, s);
+}
+
+void sw_session_set_mesh(sw_session_t *s, const sw_mesh_link_t *mesh, void *mctx)
+{
+    s->mesh = mesh;
+    s->mctx = mctx;
 }
 
 void sw_session_send_hello(sw_session_t *s)

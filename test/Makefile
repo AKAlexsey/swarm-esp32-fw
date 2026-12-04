@@ -9,7 +9,7 @@ LIB     := $(wildcard $(SRC)/*.c)
 LIBOBJ  := $(patsubst $(SRC)/%.c,build/lib_%.o,$(LIB))
 MESHSRC := $(wildcard $(MESHDIR)/*.c)
 MESHOBJ := $(patsubst $(MESHDIR)/%.c,build/mesh_%.o,$(MESHSRC))
-TESTOBJ := $(patsubst %.c,build/t_%.o,test_main.c test_core.c test_session.c test_ota_backend.c sha256.c test_mesh_air.c test_mesh_peers.c test_mesh_engine.c test_mesh_sim.c mesh_sim.c test_mesh_fuzz.c)
+TESTOBJ := $(patsubst %.c,build/t_%.o,test_main.c test_core.c test_session.c test_uart_v2.c test_ota_backend.c sha256.c test_mesh_air.c test_mesh_peers.c test_mesh_engine.c test_mesh_sim.c mesh_sim.c test_mesh_fuzz.c)
 OTA     := ../components/ota
 IDENT   := ../components/identity
 # ota_backend.c is ESP-IDF code: built here against the fake headers in stubs/ and checked by test_ota_backend.c
@@ -48,9 +48,9 @@ clean:
 	rm -rf build
 
 # Host simulator (real session code behind a pty) for exercising tools/smoke.py and tools/ota_send.py.
-build/hostsim: hostsim.c sha256.c $(LIBOBJ) $(HDRS)
+build/hostsim: hostsim.c sha256.c $(LIBOBJ) $(MESHOBJ) $(HDRS)
 	@mkdir -p build
-	$(CC) $(TESTFLAGS) hostsim.c sha256.c $(LIBOBJ) -o $@ $(SAN)
+	$(CC) $(TESTFLAGS) hostsim.c sha256.c $(LIBOBJ) $(MESHOBJ) -o $@ $(SAN)
 
 .PHONY: hostsim
 hostsim: build/hostsim

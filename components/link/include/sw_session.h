@@ -44,11 +44,24 @@ typedef struct {
     void (*sha_start)(void *ctx);
     void (*sha_update)(void *ctx, const uint8_t *data, size_t n);
     void (*sha_finish_hex)(void *ctx, char out[65]);
+
 } sw_hal_t;
+
+/* The mesh side of protocol v2, installed with sw_session_set_mesh(). Without it every mesh command answers `busy`. */
+typedef struct {
+    /* Hand one validated mesh command (mesh_config, send, set_state, peers, status) to the mesh side. It never blocks; the
+     * reply (if any) comes later through the mesh line queue. false = not accepted (no radio, queue full): `busy`. */
+    bool (*cmd)(void *ctx, const sw_cmd_t *cmd);
+    /* true from ota_begin (before `ota_ready` is written) until the OTA ends in ota_error / ota_aborted / a timeout: the mesh
+     * is paused, so no mesh line may reach the UART and no radio frame is sent. Not called when a reboot ends the OTA. */
+    void (*pause)(void *ctx, bool paused);
+} sw_mesh_link_t;
 
 typedef struct {
     const sw_hal_t *hal;
     void           *hctx;
+    const sw_mesh_link_t *mesh;
+    void           *mctx;
     sw_lp_t         lp;
     sw_mj_doc_t     doc;
     char            out[SW_MSG_MAX];
@@ -61,6 +74,7 @@ typedef struct {
 } sw_session_t;
 
 void sw_session_init(sw_session_t *s, const sw_hal_t *hal, void *hctx);
+void sw_session_set_mesh(sw_session_t *s, const sw_mesh_link_t *mesh, void *mctx);
 void sw_session_send_hello(sw_session_t *s);              /* once, right after boot, at 115200 */
 void sw_session_feed(sw_session_t *s, const uint8_t *data, size_t n);
 void sw_session_tick(sw_session_t *s);                    /* call at least every ~100 ms */

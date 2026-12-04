@@ -141,7 +141,7 @@ static void basic(void)
 {
     reset();
     sw_session_send_hello(&S);
-    CHECK_STR(line_n(0), "{\"evt\":\"hello\",\"proto\":1,\"fw\":\"fwtest\",\"sha256\":\"\",\"id\":\"\",\"mac\":\"AA:BB:CC:00:11:22\","
+    CHECK_STR(line_n(0), "{\"evt\":\"hello\",\"proto\":2,\"caps\":[\"ota\",\"mesh\"],\"fw\":\"fwtest\",\"sha256\":\"\",\"id\":\"\",\"mac\":\"AA:BB:CC:00:11:22\","
                          "\"partition\":\"ota_0\",\"ota_pending\":false,\"reset\":\"sw\"}");
     clear_out();
 

@@ -610,10 +610,10 @@ void test_fmt(void)
     strcpy(id.mac, "AA:BB:CC:DD:EE:FF"); strcpy(id.partition, "ota_1"); id.ota_pending = true; strcpy(id.reset, "poweron");
 
     int n = sw_fmt_hello(b, sizeof b, &id); b[n] = 0;
-    CHECK_STR(b, "{\"evt\":\"hello\",\"proto\":1,\"fw\":\"a1b2c3d-dirty\",\"sha256\":\"ab\",\"id\":\"DRONE_1\","
+    CHECK_STR(b, "{\"evt\":\"hello\",\"proto\":2,\"caps\":[\"ota\",\"mesh\"],\"fw\":\"a1b2c3d-dirty\",\"sha256\":\"ab\",\"id\":\"DRONE_1\","
                  "\"mac\":\"AA:BB:CC:DD:EE:FF\",\"partition\":\"ota_1\",\"ota_pending\":true,\"reset\":\"poweron\"}\n");
     n = sw_fmt_info(b, sizeof b, &id, 1234, 5); b[n] = 0;
-    CHECK_STR(b, "{\"evt\":\"info\",\"proto\":1,\"fw\":\"a1b2c3d-dirty\",\"sha256\":\"ab\",\"id\":\"DRONE_1\","
+    CHECK_STR(b, "{\"evt\":\"info\",\"proto\":2,\"caps\":[\"ota\",\"mesh\"],\"fw\":\"a1b2c3d-dirty\",\"sha256\":\"ab\",\"id\":\"DRONE_1\","
                  "\"mac\":\"AA:BB:CC:DD:EE:FF\",\"partition\":\"ota_1\",\"ota_pending\":true,\"uptime_ms\":1234,\"rid\":5}\n");
     n = sw_fmt_pong(b, sizeof b, 42, -1); b[n] = 0;
     CHECK_STR(b, "{\"evt\":\"pong\",\"uptime_ms\":42}\n");

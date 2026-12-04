@@ -24,6 +24,7 @@ int main(int argc, char **argv)
     RUN(test_otl);
     RUN(test_nvs_policy);
     RUN(test_session);
+    RUN(test_uart_v2);
     RUN(test_ota_backend);
 #endif
     RUN(test_mesh_air);

@@ -284,6 +284,7 @@ sw_mj_err_t sw_mj_parse(sw_mj_doc_t *doc, const char *text, size_t len)
             r.p++;
             skip_ws(&r);
             if (r.p >= r.end) return SW_MJ_ERR_SYNTAX;
+            fld.raw = (const char *)r.p;
             switch (*r.p) {
             case '"':
                 fld.type = SW_MJ_STR;
@@ -300,6 +301,7 @@ sw_mj_err_t sw_mj_parse(sw_mj_doc_t *doc, const char *text, size_t len)
                 if (parse_number(&r, &fld.type, &fld.i, &fld.ovf) != 0) return SW_MJ_ERR_SYNTAX;
                 break;
             }
+            fld.raw_len = (size_t)((const char *)r.p - fld.raw);
             (void)klen;
             if (doc->nfields < SW_MJ_MAX_FIELDS) {
                 doc->f[doc->nfields++] = fld;

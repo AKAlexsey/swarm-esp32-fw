@@ -144,7 +144,10 @@ def first(msgs, evt):
 
 
 def check_ident(s, o, kind):
-    s.check(o.get("proto") == 1, "%s.proto == 1" % kind, o.get("proto"))
+    # contract 3: proto 1 = the v1 firmware (no caps, meaning ["ota"]); proto 2 = the mesh firmware, caps lists "ota" and "mesh"
+    caps = o.get("caps")
+    s.check(o.get("proto") == 1 and caps is None or o.get("proto") == 2 and caps == ["ota", "mesh"],
+            "%s.proto/caps is v1 (1, no caps) or v2 (2, [ota, mesh])" % kind, (o.get("proto"), caps))
     fw = o.get("fw")
     s.check(isinstance(fw, str) and 1 <= len(fw) <= 31, "%s.fw is a string <= 31 chars" % kind, fw)
     sha = o.get("sha256")
@@ -189,7 +192,7 @@ def run(a):
         s.check(info.get("rid") == 41, "info echoes rid", info.get("rid"))
         s.check(isinstance(info.get("uptime_ms"), int) and info["uptime_ms"] >= 0, "info.uptime_ms is an int", info.get("uptime_ms"))
         if hello:
-            for k in ("proto", "fw", "sha256", "id", "mac", "partition", "ota_pending"):
+            for k in ("proto", "caps", "fw", "sha256", "id", "mac", "partition", "ota_pending"):
                 s.check(hello.get(k) == info.get(k), "hello.%s == info.%s" % (k, k), "%r vs %r" % (hello.get(k), info.get(k)))
     t, pong = first(s.cmd({"cmd": "ping", "rid": 0}, 0.5, evt="pong"), "pong")
     s.check(pong is not None and t <= 0.2, "ping -> pong within 200 ms", t)

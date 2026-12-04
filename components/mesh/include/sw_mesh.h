@@ -198,6 +198,9 @@ void sw_mesh_counters_clear(sw_mesh_t *m);
 /* the seq the next unicast / broadcast message will carry (for reporting a refused send) */
 uint16_t sw_mesh_next_seq(const sw_mesh_t *m, bool unicast);
 
+/* the engine's local clock (the HAL's now_ms): lets the UART layer report uptime on the same time base */
+uint32_t sw_mesh_now_ms(const sw_mesh_t *m);
+
 /* time base */
 uint32_t sw_mesh_time_now(const sw_mesh_t *m);
 int32_t sw_mesh_time_offset_ms(const sw_mesh_t *m);  /* mesh time minus local time, signed modular ms */
