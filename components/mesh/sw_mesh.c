@@ -237,9 +237,12 @@ void sw_mesh_on_radio_rx(sw_mesh_t *m, const uint8_t src[SW_MAC_LEN], int8_t rss
     switch (f.type) {
     case SW_AIR_ANNOUNCE:
         if (f.id[0] != '\0' && (strcmp(f.id, m->id) == 0 || sw_peers_find_id(&m->peers, f.id, src) != NULL)) {
-            m->cnt.rx_dup_id++;
-            if (m->sink != NULL && m->sink->on_dup_id != NULL) {
-                m->sink->on_dup_id(m->sctx, src, f.id);
+            m->cnt.rx_dup_id++;                      /* the counter counts every announce; the sink hears it once */
+            if (!p->dup_reported) {
+                p->dup_reported = true;              /* once per (MAC, id): cleared when the id changes or the peer leaves */
+                if (m->sink != NULL && m->sink->on_dup_id != NULL) {
+                    m->sink->on_dup_id(m->sctx, src, f.id);
+                }
             }
         }
         sw_timebase_on_announce(&m->tb, src, f.mesh_time_ms, (f.flags & SW_AIR_F_TIME_VALID) != 0, t);
@@ -290,6 +293,9 @@ bool sw_mesh_set_id(sw_mesh_t *m, const char *id)
 {
     if (id == NULL || !sw_air_id_valid(id)) {
         return false;
+    }
+    if (strcmp(m->id, id) != 0) {
+        sw_peers_clear_dup_reported(&m->peers);     /* our id is one side of every duplicate verdict */
     }
     strcpy(m->id, id);     /* length checked by sw_air_id_valid: at most SW_ID_MAX characters */
     return true;

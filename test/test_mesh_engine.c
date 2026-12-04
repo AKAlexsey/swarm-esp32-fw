@@ -739,6 +739,74 @@ static void test_time(void)
     CHECK_INT(d.mesh_time_ms, 777777 + 250);
 }
 
+/* F3a 3.4: a duplicate id is reported to the sink once per (MAC, id), not on every announce (~2 per second) */
+static void test_dup_id_once(void)
+{
+    sw_mesh_cfg_t c;
+    sw_mesh_cfg_default(&c);
+    sw_mesh_t m;
+    fk_t f;
+    uint8_t buf[SW_AIR_FRAME_MAX];
+    size_t n;
+    uint16_t seq = 0;
+    fk_start(&f, &m, &c);
+    CHECK(sw_mesh_set_id(&m, "DRONE_1"));
+
+    /* A holds DRONE_7. B announces the same id 20 times: the counter counts all, the sink hears one */
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, seq++, "DRONE_7", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    CHECK_INT(f.dups, 0);
+    for (int i = 0; i < 20; i++) {
+        f.now += 500;
+        n = mk(buf, SW_AIR_ANNOUNCE, 0, (uint16_t)(100 + i), "DRONE_7", 0, NULL, 0);
+        sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
+        n = mk(buf, SW_AIR_ANNOUNCE, 0, (uint16_t)(1 + i), "DRONE_7", 0, NULL, 0);
+        sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);          /* A keeps announcing too: it now also clashes with B */
+    }
+    CHECK_INT(f.dups, 2);                                        /* B once and A once (a different MAC), not 40 */
+    CHECK_INT(sw_mesh_counters(&m)->rx_dup_id, 40);              /* the counter is not rate-limited */
+
+    /* the id changes: judged afresh. Another id that clashes is a new report, the old one is not repeated */
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 200, "DRONE_1", 0, NULL, 0);   /* ours */
+    sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
+    CHECK_INT(f.dups, 3);
+    CHECK_STR(f.last_id, "DRONE_1");
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 201, "DRONE_1", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
+    CHECK_INT(f.dups, 3);
+
+    /* B changes to a unique id and back to the clashing one: reported again */
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 202, "DRONE_9", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
+    CHECK_INT(f.dups, 3);
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 203, "DRONE_1", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
+    CHECK_INT(f.dups, 4);
+
+    /* our own id changes: every verdict is new, the same peer's repeated announce is reported again */
+    CHECK(sw_mesh_set_id(&m, "DRONE_2"));
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 204, "DRONE_1", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);                /* no clash any more */
+    CHECK_INT(f.dups, 4);
+    CHECK(sw_mesh_set_id(&m, "DRONE_1"));
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 205, "DRONE_1", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
+    CHECK_INT(f.dups, 5);
+    CHECK(sw_mesh_set_id(&m, "DRONE_1"));                        /* setting the same id again changes nothing */
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 206, "DRONE_1", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
+    CHECK_INT(f.dups, 5);
+
+    /* B leaves (silent past the timeout) and joins again with the clashing id: reported again */
+    int leaves = f.leaves;
+    run_ticks(&f, &m, 3000, 100);
+    CHECK(f.leaves > leaves);
+    CHECK(sw_mesh_peer_find(&m, PEER_B) == NULL);
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 300, "DRONE_1", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
+    CHECK_INT(f.dups, 6);
+}
+
 void test_mesh_engine(void)
 {
     test_cfg();
@@ -746,6 +814,7 @@ void test_mesh_engine(void)
     test_state();
     test_send_api();
     test_rx();
+    test_dup_id_once();
     test_time();
 
     /* set_config on a running engine: validated, applied; the peers stay */

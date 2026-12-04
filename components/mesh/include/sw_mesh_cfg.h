@@ -54,7 +54,7 @@ typedef struct {
     uint32_t peer_timeout_ms;       /* 2*announce_ms..600000. Silent for MORE than this -> leave. Default 2000 */
     uint8_t  state_rate_hz;         /* 0..50; 0 = never broadcast state. Default 10 */
     uint32_t state_max_age_ms;      /* 1..60000. An older state is not re-broadcast. Default 500 */
-    bool     tx_requires_id;        /* nothing is sent while our drone id is empty (contract draft 8.3). Default true */
+    bool     tx_requires_id;        /* nothing is sent while our drone id is empty (contract draft 8.3). Default false (SW_CFG_TX_REQUIRES_ID_DEF) */
     /* peer statistics */
     uint8_t  rssi_smooth_shift;     /* 0..6: avg += (rssi - avg) / 2^shift. Default 2 (alpha 1/4) */
     uint16_t seq_gap_max;           /* 1..0x7FFF: a forward seq jump up to this counts as loss, more = resync. Default 64 */

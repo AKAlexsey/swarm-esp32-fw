@@ -42,6 +42,7 @@ typedef struct {
     uint32_t seq_resyncs;            /* big jumps: sender reboot or very long gap */
     uint32_t tx_ok;                  /* unicast frames to this peer acknowledged by the radio */
     uint32_t tx_fail;                /* unicast frames to this peer that the radio reported as failed */
+    bool     dup_reported;           /* the engine already told the sink that this peer's id is a duplicate */
     bool     has_seq;
     uint16_t last_seq;
     uint32_t seq_bits;               /* bit k set: seq (last_seq - k) was received; bit 0 is last_seq */
@@ -66,7 +67,8 @@ void sw_peers_init(sw_peers_t *t);
  * (returns false, full_drops++, nothing is touched: a live peer is never evicted). */
 bool sw_peers_rx(sw_peers_t *t, const sw_mesh_cfg_t *cfg, const uint8_t *mac, int8_t rssi, uint32_t now_ms,
                  bool in_stream, uint16_t seq, sw_peers_rx_t *out);
-/* Store the peer's id; returns true if it differs from the stored one (old id copied to old_id, may be NULL). */
+/* Store the peer's id; returns true if it differs from the stored one (old id copied to old_id, may be NULL).
+ * A changed id also clears dup_reported: the new id is judged afresh. */
 bool sw_peers_set_id(sw_peer_t *p, const char *id, char *old_id);
 sw_peer_t *sw_peers_find(sw_peers_t *t, const uint8_t *mac);
 const sw_peer_t *sw_peers_lookup(const sw_peers_t *t, const uint8_t *mac);   /* read-only variant */
@@ -80,6 +82,8 @@ const uint8_t *sw_peers_lowest_mac(const sw_peers_t *t);
  * Returns the number of peers removed. */
 unsigned sw_peers_expire(sw_peers_t *t, uint32_t now_ms, uint32_t timeout_ms,
                          void (*on_leave)(void *ctx, const sw_peer_t *p), void *ctx);
+/* forget which peers were already reported as duplicates (our own id changed, so every verdict is new) */
+void sw_peers_clear_dup_reported(sw_peers_t *t);
 /* feed the radio's send-status callback; false if the MAC is not in the table */
 bool sw_peers_tx_status(sw_peers_t *t, const uint8_t *mac, bool ok);
 

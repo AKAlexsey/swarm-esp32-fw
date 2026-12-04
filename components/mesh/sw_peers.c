@@ -138,7 +138,15 @@ bool sw_peers_set_id(sw_peer_t *p, const char *id, char *old_id)
     }
     memcpy(p->id, id, n);
     p->id[n] = '\0';
+    p->dup_reported = false;
     return true;
+}
+
+void sw_peers_clear_dup_reported(sw_peers_t *t)
+{
+    for (unsigned i = 0; i < SW_PEERS_MAX; i++) {
+        t->e[i].dup_reported = false;
+    }
 }
 
 const sw_peer_t *sw_peers_find_id(const sw_peers_t *t, const char *id, const uint8_t *except)

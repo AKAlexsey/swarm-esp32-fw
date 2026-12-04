@@ -177,7 +177,7 @@ one frame per due item and re-anchors the schedule, with no catch-up burst):
   first/last seen, last and smoothed RSSI, rx frames, stream frames, lost, duplicates, late, resyncs, unicast tx ok/fail;
 * **join** on the first valid frame from a new MAC, **leave** after `peer_timeout_ms` of silence (a later frame is a new
   join, with fresh statistics), **id changed** when the same MAC announces another id (also `""` to the first id), and
-  **dup id** when an ANNOUNCE carries an id that another MAC (or we) already use (reported, the frames are still processed);
+  **dup id** when an ANNOUNCE carries an id that another MAC (or we) already use (the frames are still processed; the sink hears it once per (MAC, id) until that peer's id changes, it leaves, or our own id changes; `rx_dup_id` still counts every announce);
 * a full table ignores a new MAC and counts it (`rx_peers_full`); a live peer is never evicted; our own MAC is ignored;
 * `send(dst)` fails with `E_NO_PEER` for an unknown or left peer, `E_TOO_BIG` above 243 bytes; `broadcast` is part of the
   broadcast stream; `on_send_status` feeds the per-peer unicast counters;

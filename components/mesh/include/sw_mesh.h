@@ -40,7 +40,9 @@ typedef struct {
                    const uint8_t *payload, size_t len, int8_t rssi);
     void (*on_state)(void *ctx, const uint8_t src[SW_MAC_LEN], uint16_t age_ms,
                      const uint8_t *blob, size_t len, int8_t rssi);   /* age_ms: age of the blob when it was sent */
-    void (*on_dup_id)(void *ctx, const uint8_t src[SW_MAC_LEN], const char *id);   /* same id, another MAC (or ours) */
+    /* same id, another MAC (or ours). Once per (MAC, id): repeated announces are not reported again until that peer's
+     * id changes, the peer leaves, or our own id changes. rx_dup_id still counts every announce. */
+    void (*on_dup_id)(void *ctx, const uint8_t src[SW_MAC_LEN], const char *id);
 } sw_mesh_sink_t;
 
 typedef struct {
