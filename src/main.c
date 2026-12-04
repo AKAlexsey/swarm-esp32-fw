@@ -11,6 +11,8 @@
 #include "sw_session.h"
 #if SW_MESHTEST
 #include "mesh_dbg.h"
+#else
+#include "mesh_link.h"
 #endif
 
 #define LINK_TASK_STACK  8192     /* all big buffers are static: no 4 KB arrays on a task stack */
@@ -19,13 +21,22 @@
 
 static sw_session_t s_session;    /* ~7 KB: parser + JSON scratch live in BSS */
 static uint8_t s_rx[1024];
+#if !SW_MESHTEST
+static char s_line[SW_MSG_MAX];   /* one mesh line on its way to UART0 */
+#endif
 
 static void link_task(void *arg)
 {
     (void)arg;
     sw_session_send_hello(&s_session);              /* exactly once, at 115200 */
     for (;;) {
-        int n = hal_esp_uart_read(s_rx, sizeof s_rx, READ_TIMEOUT_MS);
+#if SW_MESHTEST
+        const uint32_t wait_ms = READ_TIMEOUT_MS;
+#else
+        /* mesh lines waiting: do not sit in the read for 20 ms, the writes below pace the loop (about 25 ms per 290-byte line) */
+        const uint32_t wait_ms = mesh_link_pending() ? 0 : READ_TIMEOUT_MS;
+#endif
+        int n = hal_esp_uart_read(s_rx, sizeof s_rx, wait_ms);
         if (n > 0) {
 #if SW_MESHTEST
             if (!sw_session_ota_active(&s_session)) {
@@ -35,6 +46,18 @@ static void link_task(void *arg)
             sw_session_feed(&s_session, s_rx, (size_t)n);
         }
         sw_session_tick(&s_session);
+#if !SW_MESHTEST
+        /* The link task is the ONLY writer of UART0. Mesh lines (replies first) go out here, between the reads, at most two
+         * per loop so a ping or info reply never waits behind more than about 50 ms of them. During an OTA the adapter is
+         * paused and returns nothing: not a byte of mesh traffic can reach the transfer baud rate. */
+        for (int i = 0; i < 2 && !sw_session_ota_active(&s_session); i++) {
+            int len = mesh_link_poll(s_line, sizeof s_line);
+            if (len <= 0) {
+                break;
+            }
+            g_hal_esp.tx(NULL, (const uint8_t *)s_line, (size_t)len);
+        }
+#endif
     }
 }
 
@@ -46,6 +69,8 @@ static void start_mesh(void)
     mesh_esp_config_default(&cfg);
 #if SW_MESHTEST
     mesh_dbg_install(&cfg);
+#else
+    mesh_link_hooks(&cfg);
 #endif
     /* A failed radio bring-up leaves the v1 firmware running without a mesh (the mesh_esp API then returns false). */
     (void)mesh_esp_start(&cfg, ident.id);
@@ -57,6 +82,10 @@ void app_main(void)
     ota_backend_init();                              /* arms the 30 s rollback deadline if pending */
     hal_esp_uart_init();
     sw_session_init(&s_session, &g_hal_esp, NULL);
+#if !SW_MESHTEST
+    mesh_link_init();
+    sw_session_set_mesh(&s_session, &g_mesh_link, NULL);
+#endif
     xTaskCreate(link_task, "link", LINK_TASK_STACK, NULL, LINK_TASK_PRIO, NULL);
     start_mesh();
 }

@@ -391,7 +391,11 @@ static void mesh_task(void *arg)
         bool got = xQueueReceive(s_rxq, &ev, pdMS_TO_TICKS(MESH_ESP_LOOP_MS)) == pdTRUE;
         for (unsigned n = 0; got && n < 2 * MESH_ESP_RX_Q_DEPTH; n++) {      /* bounded: new frames keep arriving */
             if (ev.kind == EV_RX) {
-                sw_mesh_on_radio_rx(&s_mesh, ev.mac, ev.rssi, ev.data, ev.len);
+                if (s_hooks.rx != NULL) {
+                    s_hooks.rx(s_hooks.drv_ctx, ev.mac, ev.rssi, ev.data, ev.len);
+                } else {
+                    sw_mesh_on_radio_rx(&s_mesh, ev.mac, ev.rssi, ev.data, ev.len);
+                }
             } else {
                 sw_mesh_on_send_status(&s_mesh, ev.mac, ev.ok);
             }
@@ -400,7 +404,11 @@ static void mesh_task(void *arg)
         for (unsigned n = 0; n < MESH_ESP_CMD_Q_DEPTH && xQueueReceive(s_cmdq, &cmd, 0) == pdTRUE; n++) {
             do_cmd(&cmd);
         }
-        sw_mesh_tick(&s_mesh);
+        if (s_hooks.tick != NULL) {
+            s_hooks.tick(s_hooks.drv_ctx, &s_mesh);
+        } else {
+            sw_mesh_tick(&s_mesh);
+        }
         uint32_t t = now_ms();
         uint32_t gap = t - last_tick;
         last_tick = t;
@@ -477,6 +485,32 @@ esp_err_t mesh_esp_start(const mesh_esp_config_t *c, const char *id)
 bool mesh_esp_running(void)
 {
     return s_running;
+}
+
+sw_mesh_t *mesh_esp_engine(void)
+{
+    return &s_mesh;
+}
+
+bool mesh_esp_radio_apply(const sw_mesh_cfg_t *c)
+{
+    if (!s_running && s_task == NULL) {
+        return false;
+    }
+    if (radio_apply(c) != ESP_OK) {
+        (void)radio_apply(&s_cfg);                  /* put the previous channel and power back */
+        return false;
+    }
+    s_cfg.channel = c->channel;
+    s_cfg.tx_power_dbm = c->tx_power_dbm;
+    return true;
+}
+
+int mesh_esp_tx_power_dbm(void)
+{
+    mesh_esp_radio_t r;
+    mesh_esp_radio_info(&r);
+    return r.up ? r.tx_power / 4 : s_cfg.tx_power_dbm;     /* quarter dBm units: 28 -> 7 */
 }
 
 static bool post(const cmd_item_t *c, uint32_t wait_ms)

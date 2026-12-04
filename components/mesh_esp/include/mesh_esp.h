@@ -53,6 +53,11 @@ typedef struct {
     void                 *sink_ctx;
     void (*on_cycle)(void *ctx, sw_mesh_t *m);  /* once per mesh-task loop (<= MESH_ESP_LOOP_MS), after tick() */
     void                 *cycle_ctx;
+    /* UART v2 (src/mesh_link.c) takes over two steps of the mesh task. Both are optional, both run in the mesh task, and
+     * neither may block. */
+    void (*rx)(void *ctx, const uint8_t src[SW_MAC_LEN], int8_t rssi, const uint8_t *buf, size_t len);   /* NULL: sw_mesh_on_radio_rx */
+    void (*tick)(void *ctx, sw_mesh_t *m);      /* NULL: sw_mesh_tick. Also where the UART commands are executed */
+    void                 *drv_ctx;              /* the ctx of rx and tick */
 } mesh_esp_hooks_t;
 
 typedef struct {
@@ -97,6 +102,14 @@ void mesh_esp_config_default(mesh_esp_config_t *c);
  * (every API below then returns false) and nothing is left half-started. */
 esp_err_t mesh_esp_start(const mesh_esp_config_t *c, const char *id);
 bool      mesh_esp_running(void);
+/* The engine instance: valid (but not initialised) before mesh_esp_start, so a layer above can hold the pointer. Only the mesh
+ * task may call engine functions on it once the mesh runs. */
+sw_mesh_t *mesh_esp_engine(void);
+/* MESH TASK ONLY (from the hooks): apply channel and TX power to the radio, all or nothing (the old values are put back if the
+ * driver refuses one), and remember them. Used by mesh_config (UART v2). */
+bool mesh_esp_radio_apply(const sw_mesh_cfg_t *c);
+/* The TX power the driver really uses, in whole dBm (the driver quantises: 8 dBm is read back as 7). Any task. */
+int  mesh_esp_tx_power_dbm(void);
 
 /* Command API, safe from any task. */
 bool mesh_esp_set_id(const char *id);                                     /* "" or [A-Z0-9_]{1,16} */
