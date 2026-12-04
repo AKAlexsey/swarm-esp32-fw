@@ -33,3 +33,16 @@ CONFIG_ESP_TIMER_TASK_STACK_SIZE=4096
 # --- same sources -> same image (the dist/ artifacts are compared by hash) ---
 CONFIG_APP_REPRODUCIBLE_BUILD=y
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# --- Wi-Fi / ESP-NOW (components/mesh_esp). Everything else stays at the ESP-IDF default. ---
+# The radio is STA-only and never joins an AP, so the soft-AP code is not needed.
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
+# Wi-Fi settings are never persisted: NVS keeps only the drone id and the OTA image hashes (esp_wifi_set_storage(RAM)
+# is also called, this removes the NVS code path from the driver).
+CONFIG_ESP_WIFI_NVS_ENABLED=n
+# The radio bring-up (esp_wifi_init, esp_now_init) runs in app_main: 512 bytes more than the 3584 default.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
+# UART0 silence with the radio on: the log level is already NONE with LOG_MAXIMUM_EQUALS_DEFAULT (the ESP_LOGx macros of
+# Wi-Fi, PHY and ESP-NOW compile to nothing) and ESP_CONSOLE_NONE removes the ROM printf channels, so the driver's own
+# prints have nowhere to go. CONFIG_ESP_WIFI_DEBUG_PRINT and the PHY debug options stay off (the defaults): checked by
+# `grep -E "ESP_WIFI_DEBUG_PRINT|ESP_PHY_DEBUG|LOG_DEFAULT_LEVEL" sdkconfig.esp32dev` and on hardware by smoke.py.

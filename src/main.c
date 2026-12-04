@@ -1,10 +1,12 @@
-/* swarm-esp32-fw: ESP32 mesh-gateway firmware, step C1 + C2 (UART protocol, OTA with rollback).
- * No Wi-Fi / ESP-NOW is initialised here (reserved for the mesh module). UART0 carries only contract messages. */
+/* swarm-esp32-fw: ESP32 mesh-gateway firmware: UART protocol v1 + OTA with rollback (link task), and the ESP-NOW mesh
+ * (components/mesh_esp: its own task, started after the link task so `hello` is never delayed by the radio bring-up).
+ * The release build adds NO output on UART0: only contract messages. */
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "hal_esp.h"
 #include "identity.h"
+#include "mesh_esp.h"
 #include "ota_backend.h"
 #include "sw_session.h"
 
@@ -28,6 +30,16 @@ static void link_task(void *arg)
     }
 }
 
+static void start_mesh(void)
+{
+    sw_ident_t ident;
+    mesh_esp_config_t cfg;
+    identity_fill(&ident);                               /* the drone id from NVS ("" until set_id) */
+    mesh_esp_config_default(&cfg);
+    /* A failed radio bring-up leaves the v1 firmware running without a mesh (the mesh_esp API then returns false). */
+    (void)mesh_esp_start(&cfg, ident.id);
+}
+
 void app_main(void)
 {
     identity_init();
@@ -35,4 +47,5 @@ void app_main(void)
     hal_esp_uart_init();
     sw_session_init(&s_session, &g_hal_esp, NULL);
     xTaskCreate(link_task, "link", LINK_TASK_STACK, NULL, LINK_TASK_PRIO, NULL);
+    start_mesh();
 }

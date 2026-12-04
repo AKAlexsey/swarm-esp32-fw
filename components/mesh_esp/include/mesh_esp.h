@@ -1,0 +1,107 @@
+/* ESP-IDF glue for the mesh engine (components/mesh): runs sw_mesh_t on the ESP-NOW radio.
+ *
+ * Threading (the rules the whole component is built on):
+ *  - The ESP-NOW receive and send-status callbacks run in the Wi-Fi task. They ONLY copy into a static
+ *    FreeRTOS queue and return; a full queue drops the frame and counts it (stats.rx_q_drops / txs_q_drops).
+ *  - ONE mesh task owns the sw_mesh_t. It drains that queue, feeds on_radio_rx / on_send_status, runs tick()
+ *    at least every MESH_ESP_LOOP_MS, and executes commands. Nothing else touches the engine.
+ *  - Other tasks (the link task: set_id, later UART v2) call mesh_esp_set_id / _set_state / _send /
+ *    _broadcast / _set_radio. These put a command into a second static queue and return at once (true = queued,
+ *    false = not running, bad argument or queue full). The engine's verdict (no such peer, no id, ...) is only
+ *    counted (stats.cmd_failed), not returned.
+ *  - Counters and the radio read-back are copied out under a spinlock (mesh_esp_snapshot, mesh_esp_radio_info).
+ *
+ * Nothing here ever connects to an access point, and nothing here prints: the release build adds no UART0 output. */
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+#include "sw_mesh.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- radio defaults (the mesh tunables themselves come from sw_mesh_cfg_t) ---- */
+#define MESH_ESP_COUNTRY_DEF   "DE"   /* ETSI: channels 1..13 allowed (the "01" world default only allows 1..11) */
+
+/* ---- sizing (README "ESP32 glue" explains the numbers) ---- */
+#define MESH_ESP_RX_Q_DEPTH    16     /* receive + send-status events from the Wi-Fi task */
+#define MESH_ESP_CMD_Q_DEPTH   8      /* commands from other tasks */
+#define MESH_ESP_LOOP_MS       10     /* mesh task wake-up bound: tick() runs at least this often (spec: <= 50 ms) */
+#define MESH_ESP_TASK_PRIO     4      /* below the link task (5): the Pi link is never delayed by the mesh */
+#ifndef MESH_ESP_TASK_STACK
+#define MESH_ESP_TASK_STACK    4096
+#endif
+#define MESH_ESP_SET_ID_WAIT_MS 50    /* set_id may wait this long for a free command slot: losing it would desynchronise the id */
+
+/* Called inside the mesh task, so they may read the engine but MUST NOT block and must not call the mesh_esp_* API
+ * that queues (use the engine API directly in on_cycle). Both are optional. */
+typedef struct {
+    const sw_mesh_sink_t *sink;                 /* engine events, called after the glue's own bookkeeping */
+    void                 *sink_ctx;
+    void (*on_cycle)(void *ctx, sw_mesh_t *m);  /* once per mesh-task loop (<= MESH_ESP_LOOP_MS), after tick() */
+    void                 *cycle_ctx;
+} mesh_esp_hooks_t;
+
+typedef struct {
+    sw_mesh_cfg_t    mesh;                      /* channel and tx_power_qdbm are applied to the radio here */
+    char             country[3];                /* Wi-Fi country code; must allow mesh.channel */
+    mesh_esp_hooks_t hooks;
+} mesh_esp_config_t;
+
+/* Glue counters. All only ever increase; each field is written by one context (Wi-Fi task, mesh task, or a caller). */
+typedef struct {
+    uint32_t rx_cb, rx_q_drops;                 /* ESP-NOW frames received / dropped because the queue was full */
+    uint32_t txs_cb, txs_q_drops;               /* send-status callbacks / dropped */
+    uint32_t cmd_q_drops, cmd_failed;           /* commands refused (queue full) / refused by the engine */
+    uint32_t radio_send_ok, radio_send_fail;    /* esp_now_send results */
+    uint32_t peer_add, peer_add_lazy, peer_add_fail, peer_full, peer_del;  /* ESP-NOW peer list bookkeeping */
+    uint32_t ev_join, ev_leave, ev_id, ev_msg, ev_state, ev_dup;            /* default event sink: counted, dropped */
+    uint32_t loops, loop_gap_ms_max;            /* mesh task iterations; longest gap between two ticks */
+    uint32_t start_ms;                          /* esp_timer ms at which the engine started (end of radio bring-up) */
+    int32_t  last_send_err;                     /* last failing esp_now_send / esp_now_add_peer code */
+    /* read at call time, not counters */
+    uint32_t heap_free, heap_min, task_stack_hwm;
+} mesh_esp_stats_t;
+
+typedef struct {
+    bool     up;                                /* bring-up finished */
+    uint8_t  channel;                           /* esp_wifi_get_channel */
+    int8_t   tx_power;                          /* esp_wifi_get_max_tx_power, 0.25 dBm units (quantised by the driver) */
+    char     country[3];                        /* esp_wifi_get_country */
+    uint8_t  schan, nchan;                      /* allowed channels: schan .. schan + nchan - 1 */
+} mesh_esp_radio_t;
+
+typedef struct {
+    sw_mesh_counters_t cnt;                     /* engine counters, refreshed by the mesh task every loop */
+    uint8_t            peers;
+    bool               time_synced;
+} mesh_esp_snapshot_t;
+
+void mesh_esp_config_default(mesh_esp_config_t *c);
+
+/* Bring the radio up and start the mesh task. Call once, after identity_init() (it initialises NVS, which Wi-Fi needs).
+ * `id` is the drone id from NVS ("" or NULL = none yet). On any error the firmware keeps running without a mesh
+ * (every API below then returns false) and nothing is left half-started. */
+esp_err_t mesh_esp_start(const mesh_esp_config_t *c, const char *id);
+bool      mesh_esp_running(void);
+
+/* Command API, safe from any task. */
+bool mesh_esp_set_id(const char *id);                                     /* "" or [A-Z0-9_]{1,16} */
+bool mesh_esp_set_state(const uint8_t *blob, size_t len);                 /* 0..SW_AIR_STATE_MAX, 0 clears */
+bool mesh_esp_send(const uint8_t dst[SW_MAC_LEN], const uint8_t *payload, size_t len);   /* unicast, 0..243 */
+bool mesh_esp_broadcast(const uint8_t *payload, size_t len);
+/* channel 0 / tx_power 0 = leave unchanged. Validated like sw_mesh_cfg_t (1..13, 8..84). */
+bool mesh_esp_set_radio(uint8_t channel, uint8_t tx_power);
+
+/* Read-only views. */
+void mesh_esp_stats(mesh_esp_stats_t *out);
+void mesh_esp_snapshot(mesh_esp_snapshot_t *out);
+void mesh_esp_radio_info(mesh_esp_radio_t *out);
+
+#ifdef __cplusplus
+}
+#endif

@@ -5,8 +5,9 @@ updates it over the same UART (binary OTA frames, rollback). Wire contract: `esp
 (`Swarm_Intelligence/docs/contracts/`, architect-owned, never edited here).
 
 Board: DOIT ESP32 DevKit V1 (ESP32-WROOM-32, 4 MB flash). Framework: PlatformIO + ESP-IDF 5.5.3
-(`platform = espressif32@6.13.0`, gcc 14.2). **No Wi-Fi / ESP-NOW is initialised**; UART0 carries only contract
-messages (plus the ROM boot banner, which cannot be silenced on an ESP32).
+(`platform = espressif32@6.13.0`, gcc 14.2). The ESP-NOW mesh runs in its own task (`components/mesh_esp`, F3a); the
+**release build (`env:esp32dev`) adds no UART0 output**: UART0 carries only contract messages (plus the ROM boot banner,
+which cannot be silenced on an ESP32).
 
 ## Layout
 
@@ -14,11 +15,12 @@ messages (plus the ROM boot banner, which cannot be silenced on an ESP32).
 |---|---|
 | `components/link/` | **Pure C**, no ESP-IDF: CRC-32, input splitter (`sw_lp`), strict JSON (`sw_mj`), command validation (`sw_cmd`), writers (`sw_fmt`), OTA decisions (`sw_otl`), protocol session (`sw_session`, hardware via a `sw_hal_t` vtable) |
 | `components/identity/` | fw / MAC / reset reason, drone id in NVS, per-slot image hash |
-| `components/mesh/` | **Pure C**, no ESP-IDF, no Wi-Fi: ESP-NOW mesh core behind `sw_mesh_hal_t` / `sw_mesh_sink_t` vtables: air frame codec (`sw_air`), peer table (`sw_peers`), engine (`sw_mesh`), config (`sw_mesh_cfg`), time base (`sw_timebase`), empty ranging module (`sw_ranging`). Not wired to the radio yet (F3), so it is not linked into the image |
+| `components/mesh/` | **Pure C**, no ESP-IDF, no Wi-Fi: ESP-NOW mesh core behind `sw_mesh_hal_t` / `sw_mesh_sink_t` vtables: air frame codec (`sw_air`), peer table (`sw_peers`), engine (`sw_mesh`), config (`sw_mesh_cfg`), time base (`sw_timebase`), empty ranging module (`sw_ranging`) |
+| `components/mesh_esp/` | ESP-IDF glue that runs the engine on the ESP-NOW radio (bring-up, callbacks, the mesh task, the command API) |
 | `components/ota/` | `esp_ota_*` backend, mbedTLS SHA-256, 30 s rollback deadline |
 | `src/` | `app_main`, UART0 HAL |
 | `test/` | host unit tests (gcc, ASan/UBSan) + a host simulator |
-| `tools/` | `smoke.py`, `ota_send.py`, `package.py`, `image_info.py`, `pio_version.py` |
+| `tools/` | `smoke.py`, `ota_send.py`, `package.py`, `image_info.py`, `pio_version.py`, `devinfo.py` |
 | `partitions.csv`, `sdkconfig.defaults` | 4 MB map, rollback, silent console |
 
 ## Toolchain (repo-local, nothing system-wide)
@@ -231,12 +233,64 @@ F2 (UART protocol v2, waits for the approved N1 contract):
   `dup_id` frames ignored, lost peers kept in the table, reserved ranging types as the contract numbers them, payload
   limit 180, a per-peer latest-state slot with a rate gate.
 
-F3 (ESP-IDF glue and hardware):
-* Wi-Fi/ESP-NOW init, channel and TX power (`channel`, `tx_power_qdbm` are stored only), the receive queue (one task owns the
-  engine: the receive callback must only enqueue), the send-status callback, add/remove the ESP-NOW peers (20 max; the
-  table keeps 16), the tick task, the real `now_ms` and `own_mac`;
-* measure on two boards: channel 1 against 13, the lowest usable TX power, loss at distance, the real time base error;
-* check that nothing the mesh does disturbs UART0 and that OTA still works with the mesh running.
+F3a (ESP-IDF glue, code done; hardware measurements pending, see "ESP32 glue" below):
+* done: Wi-Fi/ESP-NOW bring-up with channel and TX power applied, the receive/send-status queue and the mesh task that
+  owns the engine, ESP-NOW peer add/remove, the command API, the real clock and own MAC;
+* still to measure on two boards: channel 1 against 13, the lowest usable TX power, loss at distance, the real time base error;
+* still to check on hardware: that UART0 stays silent with the radio on, and that OTA still works with the mesh running.
+
+## ESP32 glue (`components/mesh_esp/`, task F3a)
+
+`mesh_esp.h` is the API (F2 calls it from the link task). Nothing in it prints, and nothing connects to an access point.
+
+**Bring-up** (`mesh_esp_start`, called from `app_main` after the link task exists, so `hello` is never delayed by the radio):
+`esp_netif_init` + default event loop (no netif is created) -> `esp_wifi_init` -> `esp_wifi_set_storage(RAM)` ->
+`WIFI_MODE_STA` -> `esp_wifi_start` -> `esp_wifi_set_ps(WIFI_PS_NONE)` -> `esp_wifi_set_country_code("DE", false)` (the "01"
+world default allows channels 1..11 only; the country is `MESH_ESP_COUNTRY_DEF` / `mesh_esp_config_t.country`, and start
+fails if it does not allow `cfg.channel`) -> `esp_wifi_set_channel(cfg.channel)` -> `esp_wifi_set_max_tx_power(...)` ->
+`esp_now_init` -> callbacks -> the broadcast peer `FF:FF:FF:FF:FF:FF`. Channel, TX power, country and the allowed channel
+range are read back (`mesh_esp_radio_info`). A failure at any step tears Wi-Fi down again and the v1 firmware keeps
+running without a mesh (`mesh_esp_*` then return false); nothing aborts.
+`tx_power_qdbm` is passed through `tx_power_units()`, the single conversion point (identity today: the field already is in
+the driver's 0.25 dBm units; F1b moves it to dBm and only that function changes). The driver **quantises** the value
+(`{8..19}->8, {20..27}->20, {28..33}->28, {34..43}->34, {44..51}->44, {52..55}->52, {56..59}->56, {60..65}->60, {66..71}->66,
+{72..79}->72, {80..84}->80`), so the default 32 is read back as 28 (7 dBm), not 32 (8 dBm).
+
+**Threading.** The ESP-NOW receive and send-status callbacks (Wi-Fi task) only copy into one static queue and return;
+a full queue drops and counts (`rx_q_drops`, `txs_q_drops`). One **mesh task** owns `sw_mesh_t`: it drains the queue,
+calls `on_radio_rx` / `on_send_status`, executes commands, runs `sw_mesh_tick` and the optional `on_cycle` hook, and wakes
+at least every `MESH_ESP_LOOP_MS` = 10 ms (tick is therefore at most 10 ms apart, plus scheduling; the measured worst
+gap is `loop_gap_ms_max`). Other tasks call `mesh_esp_set_id / _set_state / _send / _broadcast / _set_radio`: they put a
+command into a second static queue and return at once (true = queued). `set_id` may wait up to 50 ms for a free slot
+(losing it would desynchronise the id); the others never wait. The engine's verdict on a command (no such peer, ...) is
+counted (`cmd_failed`), not returned. `src/hal_esp.c` calls `mesh_esp_set_id` after `identity_set_id` succeeded: the only
+link-layer hook; the mesh starts with the NVS id. Counters and the radio read-back are copied out under a spinlock
+(`mesh_esp_snapshot`, `mesh_esp_radio_info`).
+Unicast peers: added when the engine reports a join, removed on leave, and added lazily on first send if the join-time
+add failed. `peer_add_fail` / `peer_full` count a full list (ESP-NOW allows 20, the engine 16 + the broadcast peer = 17).
+RSSI is `esp_now_recv_info_t->rx_ctrl->rssi`. The engine stamps frames when the mesh task processes them (queue delay,
+normally under 10 ms), not at the interrupt: a hardware timestamp would need an engine API change.
+The release event sink counts events (`ev_*` in `mesh_esp_stats_t`) and drops them; F2 replaces it through `mesh_esp_hooks_t`.
+
+**Sizing** (static storage, so the numbers below are exact; the heap is Wi-Fi's own):
+
+| Item | Size | Why |
+|---|---|---|
+| `sw_mesh_t` | 2004 B | the engine, 16 peers |
+| rx queue | 16 x 264 B + 84 = 4308 B | one slot = a 250-byte frame + header. Worst case about 60 frames/s (5 drones x (2 Hz announce + 10 Hz state)); the mesh task empties it every 10 ms, so 16 slots are about 250 ms of backlog, enough for a flash-write stall during OTA; a full queue drops and counts |
+| command queue | 8 x 256 B + 84 = 2132 B | commands are rare (set_id, a state at <= 20 Hz) and only the link task posts |
+| mesh task stack | 4096 B + TCB 340 B | the chain `mesh_task` 96 + `sw_mesh_on_radio_rx` 144 + sink ~50 + `esp_now_send`/`add_peer` inside the driver (`-fstack-usage` of our code: under 400 B; the driver's depth is the unknown) leaves a wide margin; the hardware high-water mark (`task_stack_hwm`) confirms it |
+| items on the callbacks' side | 2 x 264 B static + 264 + 256 in the task | kept off the task stacks |
+| counters, snapshot, radio read-back | ~220 B | |
+| **mesh_esp total** | **about 14.2 KB** | the Wi-Fi/PHY/netif statics add about 21.6 KB: release image RAM 17144 B (F1) -> 52932 B |
+
+Priorities: Wi-Fi task 23 (ESP-IDF), link task 5, mesh task 4: UART/OTA is never delayed by the mesh. `app_main` stack
+is raised to 4096 (the bring-up runs in it). `sdkconfig.defaults` adds only: soft-AP off, Wi-Fi NVS off, main stack 4096
+(all commented there). **UART0 silence with the radio on**: the log level is NONE with `LOG_MAXIMUM_EQUALS_DEFAULT` and the
+console is NONE (no ROM printf channel), `ESP_WIFI_DEBUG_PRINT` and `ESP_PHY_DEBUG` are off; the check on hardware is
+`smoke.py`'s strict banner test with the radio on (spec 4.2.1).
+
+Release image sizes (F1 -> F3a): RAM 17144 -> 52932 B, flash 194215 -> 631539 B (31.1 % of the 1.94 MB slot).
 
 ## Hardware procedure (run once on the laptop ESP32; repeat it exactly like this)
 
