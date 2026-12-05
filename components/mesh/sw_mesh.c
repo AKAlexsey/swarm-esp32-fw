@@ -162,8 +162,15 @@ static void pend_report(sw_mesh_t *m, const sw_pend_t *e, bool ok)
 
 /* ESP-NOW statuses have only a destination, no application token. If one fails to arrive, later statuses for that
  * destination cannot safely identify their frame. Fail all its outstanding API sends and retain their FIFO markers;
- * refuse new frames there until every marker is drained by a callback. A permanently missing callback needs a radio/
- * engine reset. Other destinations keep working. Never age markers out and risk reporting somebody else's ACK. */
+ * refuse new frames there until every marker is drained by a callback. Other destinations keep working.
+ *
+ * A callback that never comes must not block its destination for ever (for the broadcast destination that would silence the
+ * whole node): a marker still waiting SW_CFG_STATUS_LOST_MS after its frame was handed to the radio is removed and counted
+ * (tx_status_lost). That is safe: at most one frame per destination is outstanding and nothing was sent to it while it was
+ * blocked, so no later status can be attributed to the wrong frame; the status of the removed frame, should it still turn up,
+ * finds no marker and only counts (tx_status_nomatch). The one case this cannot tell apart is a status delayed by more than
+ * SW_CFG_STATUS_LOST_MS that arrives after the NEXT frame to the same destination was sent: the radio reports within
+ * milliseconds, so that is a dead callback, not a late one. */
 static void pend_expire(sw_mesh_t *m, uint32_t t)
 {
     for (unsigned i = 0; i < m->pend_n; i++) {
@@ -180,6 +187,14 @@ static void pend_expire(sw_mesh_t *m, uint32_t t)
                 pend_report(m, p, false);
                 p->expired = true;
             }
+        }
+    }
+    for (unsigned i = 0; i < m->pend_n;) {               /* give up the callbacks that are not coming */
+        if (m->pend[i].expired && tdiff(t, m->pend[i].sent_ms) >= (int32_t)SW_CFG_STATUS_LOST_MS) {
+            m->cnt.tx_status_lost++;
+            pend_remove(m, i);
+        } else {
+            i++;
         }
     }
 }

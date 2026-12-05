@@ -256,14 +256,15 @@ static void status_line(sw_mesh_t *m)
        (unsigned long)(s_wtask != NULL ? uxTaskGetStackHighWaterMark(s_wtask) : 0),
        (unsigned long)sw_mesh_time_now(m), sw_mesh_time_synced(m) ? "true" : "false");
     jf(&j, ",\"cnt\":{\"tx_announce\":%lu,\"tx_state\":%lu,\"tx_msg_uni\":%lu,\"tx_msg_bcast\":%lu,\"tx_radio_fail\":%lu,"
-           "\"st_uni_ok\":%lu,\"st_uni_fail\":%lu,\"st_bc_ok\":%lu,\"st_bc_fail\":%lu,\"st_unk\":%lu,\"stale\":%lu,"
+           "\"st_uni_ok\":%lu,\"st_uni_fail\":%lu,\"st_bc_ok\":%lu,\"st_bc_fail\":%lu,\"st_unk\":%lu,\"st_lost\":%lu,\"st_nomatch\":%lu,\"stale\":%lu,"
            "\"rx_ok\":%lu,\"rx_own\":%lu,\"rx_bad_len\":%lu,\"rx_bad_swarm\":%lu,\"rx_bad_ver\":%lu,\"rx_bad_type\":%lu,"
            "\"rx_bad_pl\":%lu,\"rx_full\":%lu,\"rx_seq_dup\":%lu,\"rx_seq_old\":%lu,\"rx_dup_id\":%lu,"
            "\"joins\":%lu,\"leaves\":%lu}",
        (unsigned long)k->tx_announce, (unsigned long)k->tx_state, (unsigned long)k->tx_msg_uni,
        (unsigned long)k->tx_msg_bcast, (unsigned long)k->tx_radio_fail, (unsigned long)k->tx_status_uni_ok,
        (unsigned long)k->tx_status_uni_fail, (unsigned long)k->tx_status_bcast_ok, (unsigned long)k->tx_status_bcast_fail,
-       (unsigned long)k->tx_status_unknown, (unsigned long)k->state_stale_skips, (unsigned long)k->rx_ok,
+       (unsigned long)k->tx_status_unknown, (unsigned long)k->tx_status_lost, (unsigned long)k->tx_status_nomatch,
+       (unsigned long)k->state_stale_skips, (unsigned long)k->rx_ok,
        (unsigned long)k->rx_own, (unsigned long)k->rx_bad_len, (unsigned long)k->rx_bad_swarm,
        (unsigned long)k->rx_bad_version, (unsigned long)k->rx_bad_type, (unsigned long)k->rx_bad_payload,
        (unsigned long)k->rx_peers_full, (unsigned long)k->rx_seq_dup, (unsigned long)k->rx_seq_old,

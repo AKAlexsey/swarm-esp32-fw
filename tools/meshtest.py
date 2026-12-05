@@ -463,7 +463,8 @@ class MeshTest:
                                            "uptime_last": ups[-1] if ups else None, "heap_free_last": s1["heap"],
                                            "heap_min_first": heaps[0] if heaps else None, "heap_min_last": heaps[-1] if heaps else None,
                                            "stk_mesh": s1["stk_mesh"], "stk_wr": s1["stk_wr"], "gap_max": s1["glue"]["gap_max"],
-                                           "rx_q_drops": s1["glue"]["rx_q_drops"], "cmd_q_drops": s1["glue"]["cmd_q_drops"],
+                                           "rx_q_drops": s1["glue"]["rx_q_drops"], "txs_q_drops": s1["glue"]["txs_q_drops"],
+                                           "cmd_q_drops": s1["glue"]["cmd_q_drops"],
                                            "out_drops": s1["glue"]["out_drops"], "send_fail": s1["glue"]["send_fail"]}
             self.check(ph, len(sts) >= 0.9 * secs and mono and not hellos,
                        "%s: %d status lines in %d s, uptime grows monotonically (%s -> %s ms), no reboot (hello events: %d)" % (
@@ -471,10 +472,13 @@ class MeshTest:
             if heaps:
                 self.check(ph, heaps[-1] >= heaps[0] - 512, "%s: minimum free heap stable: %d -> %d bytes (free now %d)" % (
                     name, heaps[0], heaps[-1], s1["heap"]))
+            # a send status must never be lost (its own queue, F2b 1b); a reclaimed marker is the engine's recovery from a dead callback
+            self.check(ph, s1["glue"]["txs_q_drops"] == 0, "%s: no send status was dropped (txs_q_drops %s; engine reclaims tx_status_lost %s)" % (
+                name, s1["glue"]["txs_q_drops"], s1["cnt"].get("st_lost")))
             self.info(ph, "%s: mesh task stack: at least %d bytes were always free (high-water mark), dbg writer %s, longest tick gap %s ms, "
-                          "rx_q_drops %s, cmd_q_drops %s, out_drops %s, radio send failures %s" % (
+                          "rx_q_drops %s, txs_q_drops %s, cmd_q_drops %s, out_drops %s, radio send failures %s" % (
                               name, s1["stk_mesh"], s1["stk_wr"], s1["glue"]["gap_max"], s1["glue"]["rx_q_drops"],
-                              s1["glue"]["cmd_q_drops"], s1["glue"]["out_drops"], s1["glue"]["send_fail"]))
+                              s1["glue"]["txs_q_drops"], s1["glue"]["cmd_q_drops"], s1["glue"]["out_drops"], s1["glue"]["send_fail"]))
         for b in (self.A, self.B):
             b.send({"cmd": "dbg_state", "len": 0})
         return True

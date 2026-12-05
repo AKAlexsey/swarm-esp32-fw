@@ -57,7 +57,8 @@ typedef struct {
      * swap, not a duplicate: it takes the entry over. */
     void (*on_dup_id)(void *ctx, const uint8_t src[SW_MAC_LEN], const char *id);
     /* One frame per destination may be in flight, so a dropped callback cannot acknowledge a later message as this
-     * one. A blocked destination returns SW_MESH_E_QUEUE_FULL until that frame's callback (even after timeout).
+     * one. A blocked destination returns SW_MESH_E_QUEUE_FULL until that frame's callback (even after timeout), or until
+     * SW_CFG_STATUS_LOST_MS if the callback never comes (then the frame is given up: counters.tx_status_lost).
      * The result of a message sent through the API (sw_mesh_send / sw_mesh_broadcast that returned SW_MESH_OK), once per
      * message, contract 8.1 `sent`: ok + unicast = the MAC-level ACK, ok + broadcast = transmitted. A failed status
      * and no status within SW_CFG_SENT_TIMEOUT_MS are both reason SW_SENT_TX_FAIL. Never called for the engine's
@@ -75,8 +76,9 @@ typedef struct {
     uint32_t rx_state_held;          /* peer STATEs that arrived inside the rate gate and were held */
     uint32_t rx_state_replaced;      /* held STATEs replaced by a newer one, never delivered (the gate's "older ones are dropped") */
     uint32_t tx_status_uni_ok, tx_status_uni_fail, tx_status_bcast_ok, tx_status_bcast_fail, tx_status_unknown;
-    uint32_t tx_status_nomatch;      /* a radio status with no frame waiting for it (late after a timeout, or never sent) */
+    uint32_t tx_status_nomatch;      /* a radio status with no frame waiting for it (late after a timeout or after the reclaim, or never sent): attributed to nothing */
     uint32_t tx_status_timeout;      /* frames whose radio status did not arrive within SW_CFG_SENT_TIMEOUT_MS */
+    uint32_t tx_status_lost;         /* markers removed because no status came within SW_CFG_STATUS_LOST_MS (the destination was blocked until then) */
     uint32_t tx_pend_full;           /* a frame (ours or the API's) refused because SW_CFG_PENDING_MAX statuses are awaited */
     /* rx */
     uint32_t rx_ok;                  /* valid frames processed (not counting full-table drops) */
@@ -123,7 +125,7 @@ typedef struct {
     uint16_t seq;
     bool     api;                    /* sent through sw_mesh_send / sw_mesh_broadcast: the sink wants the result */
     bool     unicast;
-    bool     expired;                /* failed/ambiguous: retained until its callback; blocks new sends to dst */
+    bool     expired;                /* failed/ambiguous: retained until its callback or SW_CFG_STATUS_LOST_MS; blocks new sends to dst */
 } sw_pend_t;
 
 typedef struct {

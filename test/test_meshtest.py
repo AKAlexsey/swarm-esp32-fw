@@ -168,7 +168,7 @@ class FakeBoard:
                    "cfg": {"announce": ANNOUNCE, "timeout": TIMEOUT, "state_hz": HZ, "state_age": 500, "swarm": 0x5357},
                    "heap": 150000, "heap_min": 140000, "stk_mesh": 2500, "stk_wr": 1500,
                    "cnt": dict(self.cnt, tx_announce=0),
-                   "glue": dict(gap_max=12, rx_q_drops=0, cmd_q_drops=0, out_drops=0, send_fail=0),
+                   "glue": dict(gap_max=12, rx_q_drops=0, txs_q_drops=0, cmd_q_drops=0, out_drops=0, send_fail=0),
                    "peers": [dict(p, age=now - p["last"]) for p in self.peers.values()]})
 
     def loop(self):

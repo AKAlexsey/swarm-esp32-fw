@@ -17,16 +17,18 @@ static const uint8_t BCAST[SW_MAC_LEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 /* ------------------------------------------------------------------ queue items (static storage, below) */
 
-typedef enum { EV_RX = 1, EV_TXS } ev_kind_t;
-
 typedef struct {
-    uint8_t  kind;
-    bool     ok;                              /* EV_TXS */
-    int8_t   rssi;                            /* EV_RX */
-    uint8_t  mac[SW_MAC_LEN];                 /* EV_RX: source, EV_TXS: destination */
-    uint16_t len;                             /* EV_RX: min(frame length, SW_AIR_FRAME_MAX + 1): 251 = "too long" */
+    int8_t   rssi;
+    uint8_t  mac[SW_MAC_LEN];                 /* source */
+    uint16_t len;                             /* min(frame length, SW_AIR_FRAME_MAX + 1): 251 = "too long" */
     uint8_t  data[SW_AIR_FRAME_MAX + 1];
 } ev_item_t;
+
+/* a send status: tiny, in its own queue so that no burst of received frames can ever push one out */
+typedef struct {
+    uint8_t  mac[SW_MAC_LEN];                 /* destination of the frame the radio reports on */
+    bool     ok;
+} txs_item_t;
 
 typedef enum { CMD_SET_ID = 1, CMD_SET_STATE, CMD_SEND, CMD_BROADCAST, CMD_SET_RADIO } cmd_kind_t;
 
@@ -46,14 +48,15 @@ static sw_mesh_cfg_t       s_cfg;             /* mesh task only (after start) */
 static volatile bool       s_running;
 static volatile bool       s_start_done;      /* mesh_esp_start() has returned (either way) */
 
-static StaticQueue_t       s_rxq_buf, s_cmdq_buf;
+static StaticQueue_t       s_rxq_buf, s_txsq_buf, s_cmdq_buf;
 static uint8_t             s_rxq_mem[MESH_ESP_RX_Q_DEPTH * sizeof(ev_item_t)];
+static uint8_t             s_txsq_mem[MESH_ESP_TXS_Q_DEPTH * sizeof(txs_item_t)];
 static uint8_t             s_cmdq_mem[MESH_ESP_CMD_Q_DEPTH * sizeof(cmd_item_t)];
-static QueueHandle_t       s_rxq, s_cmdq;
+static QueueHandle_t       s_rxq, s_txsq, s_cmdq;
 
 static StaticTask_t        s_tcb;
 static StackType_t         s_stack[MESH_ESP_TASK_STACK];
-static TaskHandle_t        s_task;
+static TaskHandle_t volatile s_task;          /* written once by the starter; the Wi-Fi callbacks only read it to wake the task */
 
 static portMUX_TYPE        s_mux = portMUX_INITIALIZER_UNLOCKED;
 static mesh_esp_stats_t    s_st;
@@ -212,6 +215,16 @@ static const sw_mesh_sink_t k_sink = {s_join, s_leave, s_id, s_msg, s_state, s_d
 
 /* ------------------------------------------------------------------ Wi-Fi task callbacks: copy, enqueue, return */
 
+/* The mesh task sleeps on its notification (not on one queue), so a frame and a status wake it equally. Before the task exists
+ * nothing is lost: the queues hold the items and the task's first loop drains them. */
+static void wake_mesh_task(void)
+{
+    TaskHandle_t t = s_task;
+    if (t != NULL) {
+        xTaskNotifyGive(t);
+    }
+}
+
 static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
 {
     s_st.rx_cb++;
@@ -219,8 +232,6 @@ static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data, int le
         return;
     }
     static ev_item_t it;                       /* the Wi-Fi task is the only caller: one static item, not 270 B of its stack */
-    it.kind = EV_RX;
-    it.ok = false;
     it.rssi = info->rx_ctrl != NULL ? (int8_t)info->rx_ctrl->rssi : -127;
     memcpy(it.mac, info->src_addr, SW_MAC_LEN);
     it.len = (uint16_t)(len > SW_AIR_FRAME_MAX ? SW_AIR_FRAME_MAX + 1 : len);   /* the engine counts > 250 as bad_len */
@@ -230,6 +241,7 @@ static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data, int le
     if (xQueueSend(s_rxq, &it, 0) != pdTRUE) {
         s_st.rx_q_drops++;
     }
+    wake_mesh_task();
 }
 
 static void on_sent(const esp_now_send_info_t *tx, esp_now_send_status_t status)
@@ -238,15 +250,13 @@ static void on_sent(const esp_now_send_info_t *tx, esp_now_send_status_t status)
     if (tx == NULL || tx->des_addr == NULL) {
         return;
     }
-    static ev_item_t it;
-    it.kind = EV_TXS;
+    txs_item_t it;                             /* 8 bytes: on the stack, and its own queue (see mesh_esp.h) */
     it.ok = status == ESP_NOW_SEND_SUCCESS;
-    it.rssi = 0;
-    it.len = 0;
     memcpy(it.mac, tx->des_addr, SW_MAC_LEN);
-    if (xQueueSend(s_rxq, &it, 0) != pdTRUE) {
-        s_st.txs_q_drops++;
+    if (xQueueSend(s_txsq, &it, 0) != pdTRUE) {
+        s_st.txs_q_drops++;                    /* cannot happen (depth >= SW_CFG_PENDING_MAX); the engine would recover after SW_CFG_STATUS_LOST_MS */
     }
+    wake_mesh_task();
 }
 
 /* ------------------------------------------------------------------ radio */
@@ -382,29 +392,31 @@ static void do_cmd(const cmd_item_t *c)
 static void mesh_task(void *arg)
 {
     (void)arg;
-    static ev_item_t ev;                       /* static: keeps ~540 B of queue items off the task stack */
+    static ev_item_t ev;                       /* static: keeps ~270 B of queue items off the task stack */
     static cmd_item_t cmd;
     uint32_t last_tick = now_ms();
     uint32_t last_snap = 0;
     for (;;) {
-        /* Wake on a frame, or when MESH_ESP_LOOP_MS have passed since the last tick: commands are polled, so the cost of a
-         * second wake source (a queue set) is traded for at most MESH_ESP_LOOP_MS of command latency. The wait is the time LEFT
-         * of the period (not a fresh period after the loop's own work), so the gap between two ticks stays <= MESH_ESP_LOOP_MS
-         * = SW_CFG_TICK_MS, which the `sent` deadline (sw_mesh_cfg.h) counts on. At least 1 ms, so a slow loop never spins. */
+        /* Wake on a frame or a send status (the callbacks notify this task), or when MESH_ESP_LOOP_MS have passed since the last
+         * tick: commands are polled, so the cost of another wake source is traded for at most MESH_ESP_LOOP_MS of command latency.
+         * The wait is the time LEFT of the period (not a fresh period after the loop's own work), so the gap between two ticks
+         * stays <= MESH_ESP_LOOP_MS = SW_CFG_TICK_MS, which the `sent` deadline (sw_mesh_cfg.h) counts on. At least 1 ms, so a
+         * slow loop never spins. The queues are drained whether or not a notification arrived. */
         uint32_t since = now_ms() - last_tick;
         uint32_t left = since >= MESH_ESP_LOOP_MS ? 1 : MESH_ESP_LOOP_MS - since;
-        bool got = xQueueReceive(s_rxq, &ev, pdMS_TO_TICKS(left)) == pdTRUE;
-        for (unsigned n = 0; got && n < 2 * MESH_ESP_RX_Q_DEPTH; n++) {      /* bounded: new frames keep arriving */
-            if (ev.kind == EV_RX) {
-                if (s_hooks.rx != NULL) {
-                    s_hooks.rx(s_hooks.drv_ctx, ev.mac, ev.rssi, ev.data, ev.len);
-                } else {
-                    sw_mesh_on_radio_rx(&s_mesh, ev.mac, ev.rssi, ev.data, ev.len);
-                }
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(left));
+        /* statuses first: they free destinations and complete `sent`; every one that was queued is delivered (the bound is
+         * generous: statuses keep arriving while this runs) */
+        txs_item_t ts;
+        for (unsigned n = 0; n < 2 * MESH_ESP_TXS_Q_DEPTH && xQueueReceive(s_txsq, &ts, 0) == pdTRUE; n++) {
+            sw_mesh_on_send_status(&s_mesh, ts.mac, ts.ok);
+        }
+        for (unsigned n = 0; n < 2 * MESH_ESP_RX_Q_DEPTH && xQueueReceive(s_rxq, &ev, 0) == pdTRUE; n++) {   /* bounded: new frames keep arriving */
+            if (s_hooks.rx != NULL) {
+                s_hooks.rx(s_hooks.drv_ctx, ev.mac, ev.rssi, ev.data, ev.len);
             } else {
-                sw_mesh_on_send_status(&s_mesh, ev.mac, ev.ok);
+                sw_mesh_on_radio_rx(&s_mesh, ev.mac, ev.rssi, ev.data, ev.len);
             }
-            got = xQueueReceive(s_rxq, &ev, 0) == pdTRUE;
         }
         for (unsigned n = 0; n < MESH_ESP_CMD_Q_DEPTH && xQueueReceive(s_cmdq, &cmd, 0) == pdTRUE; n++) {
             do_cmd(&cmd);
@@ -460,6 +472,7 @@ static esp_err_t mesh_esp_start_impl(const mesh_esp_config_t *c, const char *id)
     s_hooks = c->hooks;
     s_cfg = c->mesh;
     s_rxq = xQueueCreateStatic(MESH_ESP_RX_Q_DEPTH, sizeof(ev_item_t), s_rxq_mem, &s_rxq_buf);
+    s_txsq = xQueueCreateStatic(MESH_ESP_TXS_Q_DEPTH, sizeof(txs_item_t), s_txsq_mem, &s_txsq_buf);
     s_cmdq = xQueueCreateStatic(MESH_ESP_CMD_Q_DEPTH, sizeof(cmd_item_t), s_cmdq_mem, &s_cmdq_buf);
 
     esp_err_t e = radio_bring_up(c);

@@ -2,9 +2,15 @@
  *
  * Threading (the rules the whole component is built on):
  *  - The ESP-NOW receive and send-status callbacks run in the Wi-Fi task. They ONLY copy into a static
- *    FreeRTOS queue and return; a full queue drops the frame and counts it (stats.rx_q_drops / txs_q_drops).
- *  - ONE mesh task owns the sw_mesh_t. It drains that queue, feeds on_radio_rx / on_send_status, runs tick()
- *    at least every MESH_ESP_LOOP_MS, and executes commands. Nothing else touches the engine.
+ *    FreeRTOS queue, wake the mesh task and return. Received frames and send statuses use TWO queues: a full receive queue
+ *    drops the frame and counts it (stats.rx_q_drops), which is a radio loss like any other. A send status must NEVER
+ *    be lost: the engine allows one frame per destination and waits for its status, so a lost status silences that
+ *    destination (for the broadcast one: the whole node) until the engine's SW_CFG_STATUS_LOST_MS reclaim. The status queue
+ *    is therefore its own, never shared with received frames, and at least as deep as the number of frames the engine can
+ *    have outstanding (MESH_ESP_TXS_Q_DEPTH, static-asserted below); stats.txs_q_drops must stay 0.
+ *  - ONE mesh task owns the sw_mesh_t. It sleeps on a task notification (given by both callbacks) for at most MESH_ESP_LOOP_MS, drains
+ *    the status queue and then the receive queue, feeds on_send_status / on_radio_rx, runs tick() at least every
+ *    MESH_ESP_LOOP_MS, and executes commands. Nothing else touches the engine.
  *  - Other tasks (the link task: set_id, later UART v2) call mesh_esp_set_id / _set_state / _send /
  *    _broadcast / _set_radio. These put a command into a second static queue and return at once (true = queued,
  *    false = not running, bad argument or queue full). The engine's verdict (no such peer, no id, ...) is only
@@ -33,7 +39,12 @@ extern "C" {
 #define MESH_ESP_COUNTRY_DEF   "DE"   /* ETSI: channels 1..13 allowed (the "01" world default only allows 1..11) */
 
 /* ---- sizing (README "ESP32 glue" explains the numbers) ---- */
-#define MESH_ESP_RX_Q_DEPTH    16     /* receive + send-status events from the Wi-Fi task */
+#define MESH_ESP_RX_Q_DEPTH    16     /* received frames from the Wi-Fi task (a full queue = a radio loss, counted) */
+/* Send statuses from the Wi-Fi task. The engine hands at most SW_CFG_PENDING_MAX frames to the radio before their statuses are back
+ * (it refuses the rest), so SW_CFG_PENDING_MAX slots cannot overflow. Twice that: after a marker was reclaimed (a status that is
+ * merely very late, SW_CFG_STATUS_LOST_MS) the destination may get a new frame while the old status is still on its way. */
+#define MESH_ESP_TXS_Q_DEPTH   (2 * SW_CFG_PENDING_MAX)
+_Static_assert(MESH_ESP_TXS_Q_DEPTH >= SW_CFG_PENDING_MAX, "the send-status queue must hold every status the engine can be waiting for");
 #define MESH_ESP_CMD_Q_DEPTH   8      /* commands from other tasks */
 #define MESH_ESP_LOOP_MS       SW_CFG_TICK_MS   /* mesh task wake-up bound: tick() runs at least this often; the `sent` deadline derives from it (sw_mesh_cfg.h) */
 #define MESH_ESP_TASK_PRIO     4      /* below the link task (5): the Pi link is never delayed by the mesh */
@@ -69,7 +80,7 @@ typedef struct {
 /* Glue counters. All only ever increase; each field is written by one context (Wi-Fi task, mesh task, or a caller). */
 typedef struct {
     uint32_t rx_cb, rx_q_drops;                 /* ESP-NOW frames received / dropped because the queue was full */
-    uint32_t txs_cb, txs_q_drops;               /* send-status callbacks / dropped */
+    uint32_t txs_cb, txs_q_drops;               /* send-status callbacks / dropped: txs_q_drops must stay 0 (own queue, see above) */
     uint32_t cmd_q_drops, cmd_failed;           /* commands refused (queue full) / refused by the engine */
     uint32_t radio_send_ok, radio_send_fail;    /* esp_now_send results */
     uint32_t peer_add, peer_add_lazy, peer_add_fail, peer_full, peer_del;  /* ESP-NOW peer list bookkeeping */

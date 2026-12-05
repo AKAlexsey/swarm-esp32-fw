@@ -47,6 +47,9 @@ class FakeUART:
         self.noack = False
         self.timed = []
         self.dup_reported = False
+        self.next_peer_state = 0.2
+        self.n_state = 0
+        self.lose_until = None                      # SIM1 is silent (a lost send status) until then
 
     def ctl(self, line):
         word = line.split()
@@ -54,6 +57,13 @@ class FakeUART:
             event = dict(evt="peer", **{"from": word[1]}, mac="02:00:00:00:00:5%s" % word[1][-1],
                          state="lost" if word[2] == "1" else "joined")
             self.timed.append((self.clock() + (1.0 if word[2] == "1" else 0.4), event, word[1], event["state"]))
+        elif word[0] == "losestatus":
+            if self.fault == "no-recovery":          # a firmware without the reclaim: SIM1 never transmits again, is `lost` after 3 s
+                self.lose_until = float("inf")
+                self.timed.append((self.clock() + 3.0, dict(evt="peer", **{"from": "SIM1"}, mac="02:00:00:00:00:51", state="lost"),
+                                   "SIM1", "lost"))
+            else:
+                self.lose_until = self.clock() + 1.05
         elif word[0] == "noack":
             self.noack = word[1] == "1"
         elif word[0] in ("msg", "state"):
@@ -95,6 +105,17 @@ class FakeUART:
             self.timed.remove(item)
             self.emit(item[1])
             self.peer_state[item[2]] = "lost" if item[3] == "lost" else "active"
+        if self.sim_peers and self.ota_at is None and not self.no_mesh:
+            while self.next_peer_state <= now:        # what hostsim's two peers broadcast: a state, 5 times a second
+                for name in ("SIM1", "SIM2"):
+                    silent = name == "SIM1" and self.lose_until is not None and self.next_peer_state < self.lose_until
+                    if not silent and self.peer_state[name] == "active":
+                        self.emit(dict(evt="peer_state", **{"from": name}, mac="02:00:00:00:00:5%s" % name[-1], rssi=-55,
+                                       age_ms=3, data=dict(sim=name, n=self.n_state)))
+                self.n_state += 1
+                self.next_peer_state += 0.2
+        else:
+            self.next_peer_state = max(self.next_peer_state, now)
         if self.ota_at is not None and now - self.ota_at >= 10:
             self.ota_at = None
             self.emit(dict(evt="ota_error", reason="timeout"))
@@ -112,8 +133,9 @@ class FakeUART:
             self.next_status += 5
 
     def read(self, size):
-        self.clock.sleep(0.01)
-        self.tick()
+        if size > 1 or not self.pending:              # Link.finish() drains the rest of a line byte by byte: that takes no virtual time
+            self.clock.sleep(0.01)
+            self.tick()
         # Fragment lines, including UTF-8 bytes, to exercise continuous framing.
         take = min(size, 37, len(self.pending))
         data = bytes(self.pending[:take])
@@ -375,6 +397,26 @@ class SuiteTests(unittest.TestCase):
         leaky_runner.args.sim_ctl = forward_everything
         self.assertEqual(leaky_runner.run(), 1)
         self.assertTrue(any(text.startswith("FAIL ") and "hostile payload" in text for text in output))
+
+    def test_lost_send_status_recovery_is_checked(self):
+        # F2b 1b: a peer whose send status is lost must come back by itself, and not be reported lost
+        runner, uart, output = suite(peers=True, ctl=True)
+        self.assertEqual(runner.run(), 0, "\n".join(text for text in output if text.startswith("FAIL")))
+        for what in ("the lost status silenced SIM1", "SIM1 recovered within", "SIM1's state flows again", "SIM2 is unaffected",
+                     "no peer was reported lost"):
+            self.assertTrue(any(text.startswith("PASS ") and what in text for text in output), what)
+        # a firmware that never recovers (no reclaim): SIM1 stays silent and is reported lost: the tool must fail
+        runner, uart, output = suite("no-recovery", peers=True, ctl=True)
+        self.assertEqual(runner.run(), 1)
+        for what in ("SIM1 recovered within", "SIM1's state flows again", "no peer was reported lost"):
+            self.assertTrue(any(text.startswith("FAIL ") and what in text for text in output), what)
+        # and the control line must be there: without it the silence check itself fails (nothing was lost, the test is vacuous)
+        runner, uart, output = suite(peers=True, ctl=True)
+        original = uart.ctl
+        uart.ctl = lambda line: None if line.startswith("losestatus") else original(line)
+        runner.args.sim_ctl = uart.ctl
+        self.assertEqual(runner.run(), 1)
+        self.assertTrue(any(text.startswith("FAIL ") and "the test is not vacuous" in text for text in output))
 
     def test_no_mesh_firmware_caps_ota_and_busy(self):
         runner, uart, output = suite(no_mesh=True)

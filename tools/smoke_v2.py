@@ -11,8 +11,9 @@ erased); full image transfers and rollback remain tools/ota_send.py's job.
 --expect-empty-id checks a freshly erased board before setting SMOKE_V2. An empty
 ID cannot be restored by the protocol. Other IDs and configuration are restored.
 --sim-ctl FIFO (hostsim only) drives the simulated peers: a silent peer becomes `lost` and stays listed, comes back as
-`joined`, a lost ACK gives tx_fail, a duplicate id is reported once, and hostile message and state payloads (a second
-line, invalid JSON, a raw line break) never reach the line stream.
+`joined`, a lost ACK gives tx_fail, a duplicate id is reported once, hostile message and state payloads (a second
+line, invalid JSON, a raw line break) never reach the line stream, and a peer whose radio send status is lost
+(`losestatus`) is out of the air for about a second and then transmits again.
 --no-mesh checks a firmware whose radio bring-up failed (hostsim --no-mesh, or a board with the radio broken): hello and info say
 caps ["ota"], every mesh command answers `busy`, the v1 commands still work; no mesh traffic is expected.
 Simulator checks are plumbing evidence, never two-board radio acceptance.
@@ -539,6 +540,31 @@ class Suite:
         self.check(back is not None, "restored id -> SIM2 joins again", back)
         self.config(DEFAULTS)
 
+    def lost_status(self):
+        """F2b 1b: ONE radio send status of a peer is lost (hostsim `losestatus`). The engine allows one frame per destination and
+        waits for its status, so without the reclaim (SW_CFG_STATUS_LOST_MS = 1 s) that peer would never transmit again and
+        would be `lost` after peer_timeout_ms. With it the peer is out of the air for about a second and comes back by itself."""
+        states, _ = self.peer_states()
+        self.check(states.get("SIM1") == "active" and states.get("SIM2") == "active", "both simulated peers active before the loss", states)
+        mark, t0 = len(self.link.stream.messages), self.link.clock()
+        self.control("losestatus SIM1 1")
+        self.link.collect(4.5)
+        msgs = self.link.stream.messages[mark:]
+
+        def stamps(peer):
+            return [m.at for m in msgs if m.obj.get("evt") == "peer_state" and m.obj.get("from") == peer]
+
+        sim1, sim2 = stamps("SIM1"), stamps("SIM2")
+        gaps1 = [b - a for a, b in zip([t0] + sim1, sim1 + [t0 + 4.5])]
+        self.check(max(gaps1) >= 0.8, "the lost status silenced SIM1 (the test is not vacuous)", round(max(gaps1), 2))
+        self.check(max(gaps1) <= 2.0, "SIM1 recovered within about SW_CFG_STATUS_LOST_MS", round(max(gaps1), 2))
+        self.check(bool(sim1) and sim1[-1] >= t0 + 3.5, "SIM1's state flows again at the end of the window", sim1[-3:])
+        self.check(max([b - a for a, b in zip([t0] + sim2, sim2 + [t0 + 4.5])]) <= 0.8, "SIM2 is unaffected")
+        lost = [m.obj for m in msgs if m.obj.get("evt") == "peer" and m.obj.get("state") == "lost"]
+        self.check(not lost, "no peer was reported lost (peer_timeout_ms 3000 > the blocked second)", lost)
+        states, _ = self.peer_states()
+        self.check(states.get("SIM1") == "active" and states.get("SIM2") == "active", "both simulated peers still active", states)
+
     def cleanup(self):
         # A failed OTA check must not strand the device in transfer mode.
         if self.args.ota_pause:
@@ -565,6 +591,7 @@ class Suite:
                     self.simulated_peers()
                     if getattr(self.args, "sim_ctl", None):
                         self.simulated_events()
+                        self.lost_status()
                 if self.args.ota_pause:
                     self.ota_pause()
         finally:

@@ -62,6 +62,16 @@ extern "C" {
 #define SW_CFG_SENT_BOUND_MS        100        /* contract 6: `send` -> `sent` */
 #define SW_CFG_SENT_TIMEOUT_MS      (SW_CFG_SENT_BOUND_MS - 2 * SW_CFG_TICK_MS)   /* 80: no radio status after this long -> tx_fail */
 _Static_assert(SW_CFG_SENT_TIMEOUT_MS > 2 * SW_CFG_TICK_MS, "the send-status deadline must leave room for a real MAC ACK");
+/* A radio send status that never arrives. ESP-NOW reports every send within a few milliseconds, so after SW_CFG_STATUS_LOST_MS
+ * (counted from the moment the frame was handed to the radio, and necessarily later than the `sent` deadline above) the callback
+ * is given up: the marker is removed (tx_status_lost) and the destination can be used again. The engine allows one frame per
+ * destination and sent nothing to it meanwhile, so no later status can be taken for a different frame; a status that does
+ * turn up afterwards finds no marker and is only counted (tx_status_nomatch). Without this a single lost callback would silence
+ * the destination until a reboot (for the broadcast destination: the whole node, which then looks lost to every peer).
+ * 1000 ms: far above the radio's own timing (the longest ESP-NOW retry cycle is a few tens of ms), short enough that a node that
+ * lost one status is out of the air for about one announce period and stays below the default peer_timeout_ms (3000). */
+#define SW_CFG_STATUS_LOST_MS       1000
+_Static_assert(SW_CFG_STATUS_LOST_MS > SW_CFG_SENT_TIMEOUT_MS, "the `sent` deadline comes first, the reclaim much later");
 #define SW_CFG_DUP_TRACK            8          /* (MAC, id) duplicate reports remembered, oldest forgotten first */
 
 typedef struct {

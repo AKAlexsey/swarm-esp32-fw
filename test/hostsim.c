@@ -167,6 +167,7 @@ typedef struct {
     uint8_t   mac[SW_MAC_LEN];
     char      name[8];
     bool      silent;
+    unsigned  lose_status;             /* the next N send statuses of this peer are lost (the driver never calls back) */
     uint32_t  next_state_ms;
     unsigned  n;
 } peer_t;
@@ -212,7 +213,11 @@ static bool node_send(int from, const uint8_t *dst, const uint8_t *buf, size_t l
     }
     bool ok = dst == NULL || (heard > 0 && !(from == 0 && noack));
     static const uint8_t bc[SW_MAC_LEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-    air_put(t + 5, from, -1, ok, NULL, 0, dst != NULL ? dst : bc);
+    if (from > 0 && PEER[from - 1].lose_status > 0) {
+        PEER[from - 1].lose_status--;                           /* the frame went out, its status never comes back */
+    } else {
+        air_put(t + 5, from, -1, ok, NULL, 0, dst != NULL ? dst : bc);
+    }
     return true;
 }
 static bool dut_send(void *c, const uint8_t *dst, const uint8_t *buf, size_t len) { (void)c; return node_send(0, dst, buf, len); }
@@ -306,6 +311,8 @@ static int from_hex(const char *h, uint8_t *out, size_t cap)
 
 /* test controls, one per line on the --ctl FIFO:
  *   silent SIM1 1|0        the peer stops transmitting and hearing (and starts again)
+ *   losestatus SIM1 N      the next N send statuses of the peer's frames are lost (a dead driver callback): the peer's engine must
+ *                          give the marker up after SW_CFG_STATUS_LOST_MS and resume (F2b 1b)
  *   noack 1|0              the device's unicast frames get no MAC ACK
  *   id SIM2 NAME           the peer announces under another id (a duplicate id when NAME is an active peer's)
  *   msg SIM1 uni|bcast HEX the peer sends this raw payload (hex) as a message to the device (invalid JSON is allowed)
@@ -316,6 +323,7 @@ static void ctl_line(char *l)
     int n = sscanf(l, "%15s %15s %599s %599s", a, b, c, h);
     peer_t *p = (n >= 2 && strncmp(b, "SIM", 3) == 0 && (b[3] == '1' || b[3] == '2')) ? &PEER[b[3] - '1'] : NULL;
     if (strcmp(a, "silent") == 0 && p && n >= 3) p->silent = c[0] == '1';
+    else if (strcmp(a, "losestatus") == 0 && p && n >= 3) p->lose_status = (unsigned)atoi(c);
     else if (strcmp(a, "noack") == 0 && n >= 2) noack = b[0] == '1';
     else if (strcmp(a, "id") == 0 && p && n >= 3) sw_mesh_set_id(&p->m, c);
     else if ((strcmp(a, "msg") == 0 || strcmp(a, "state") == 0) && p) {

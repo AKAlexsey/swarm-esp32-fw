@@ -501,8 +501,52 @@ static void scenario_sent_results(void)
     sim_run(&a, 20, 10);
     CHECK_INT(a.node[0].sent_ok, 3); /* unaffected destination continues normally */
     sim_run(&a, 600, 10);
-    CHECK_INT(a.node[0].sent_fail, 2); /* no repeated result, and no unsafe timeout-based recovery */
-    CHECK_INT(sw_mesh_send(&a.node[0].m, a.node[1].mac, data, 2, NULL), SW_MESH_E_QUEUE_FULL);
+    CHECK_INT(a.node[0].sent_fail, 2); /* no repeated result */
+    CHECK_INT(sw_mesh_send(&a.node[0].m, a.node[1].mac, data, 2, NULL), SW_MESH_E_QUEUE_FULL);   /* still inside SW_CFG_STATUS_LOST_MS */
+    sim_run(&a, SW_CFG_STATUS_LOST_MS, 10);                       /* ... and after it the destination is usable again (F2b 1b) */
+    CHECK_INT(a.node[0].m.cnt.tx_status_lost, 1);
+    CHECK_INT(sw_mesh_send(&a.node[0].m, a.node[1].mac, data, 2, &seq), SW_MESH_OK);
+    sim_run(&a, 20, 10);
+    CHECK_INT(a.node[0].sent_ok, 4);
+    CHECK_INT(a.node[0].last_sent_seq, seq);
+    CHECK_INT(a.node[0].sent_fail, 2);
+}
+
+/* F2b 1b: ONE send status that never arrives (the driver lost the callback) must not silence the destination for good. The
+ * broadcast destination matters most: a node that cannot broadcast announces nothing and sends no state, so to every peer
+ * it would look lost. It is out of the air for about SW_CFG_STATUS_LOST_MS and then comes back by itself. */
+static void scenario_status_lost(void)
+{
+    sim_air_t a;
+    make(&a, 3, 77);
+    start(&a);
+    sim_run_feeding(&a, 1500, 10, 0, 100);
+    CHECK_INT(sw_mesh_peer_active_count(&a.node[1].m), 2);
+    CHECK_INT(a.node[0].m.cnt.tx_status_lost, 0);
+    int before = a.node[1].states_from[0];
+    CHECK(before > 5);
+
+    a.drop_status[0] = true;                                       /* the next frame of node 0 gets no status */
+    sim_run_feeding(&a, 110, 10, 0, 100);
+    a.drop_status[0] = false;                                      /* only that one is lost */
+    int stuck = a.node[1].states_from[0];
+    sim_run_feeding(&a, SW_CFG_STATUS_LOST_MS - 200, 10, 0, 100);   /* blocked: nothing from node 0 reaches the others */
+    CHECK(a.node[1].states_from[0] <= stuck + 1);                  /* (one frame may already have been on the air) */
+    CHECK_INT(a.node[0].m.cnt.tx_status_lost, 0);
+    uint32_t pend_full = a.node[0].m.cnt.tx_pend_full;
+    CHECK(pend_full > 0);                                          /* the engine refused its own frames meanwhile */
+
+    sim_run_feeding(&a, 400, 10, 0, 100);                          /* the marker is reclaimed and node 0 is back */
+    CHECK_INT(a.node[0].m.cnt.tx_status_lost, 1);
+    CHECK(a.node[1].states_from[0] > stuck + 1);
+    CHECK(a.node[2].states_from[0] > stuck + 1);
+    CHECK_INT(a.node[1].leaves, 0);                                 /* the others never gave node 0 up (peer_timeout_ms 2000) */
+    CHECK_INT(a.node[2].leaves, 0);
+    CHECK_INT(sw_mesh_peer_active_count(&a.node[1].m), 2);
+    sim_run_feeding(&a, 3000, 10, 0, 100);                         /* and it stays healthy: one reclaim, no more */
+    CHECK_INT(a.node[0].m.cnt.tx_status_lost, 1);
+    CHECK(a.node[0].m.pend_n <= 2);
+    CHECK(a.node[1].states_from[0] > stuck + 20);
 }
 
 void test_mesh_sim(void)
@@ -510,6 +554,7 @@ void test_mesh_sim(void)
     scenario_discovery();
     scenario_routing();
     scenario_sent_results();
+    scenario_status_lost();
     scenario_state();
     scenario_state_gate();
     scenario_reset();

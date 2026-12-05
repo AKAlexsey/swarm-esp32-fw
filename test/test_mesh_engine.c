@@ -1295,8 +1295,8 @@ static void test_sent_results(void)
     sw_mesh_on_send_status(&m, bc, true);
     CHECK_INT(f.sent_results, 2);
     CHECK(f.sent_ok);
-    f.now += 1000;
-    sw_mesh_on_send_status(&m, PEER_A, true); /* late ACK consumes marker, never reverses failure */
+    f.now += SW_CFG_STATUS_LOST_MS / 2;
+    sw_mesh_on_send_status(&m, PEER_A, true); /* late ACK (before SW_CFG_STATUS_LOST_MS) consumes marker, never reverses failure */
     CHECK_INT(f.sent_results, 2);
     CHECK_INT(sw_mesh_send(&m, PEER_A, data, 2, &aseq), SW_MESH_OK);
     f.now += SW_CFG_SENT_TIMEOUT_MS; /* callback itself enforces deadline, with no preceding tick */
@@ -1306,27 +1306,152 @@ static void test_sent_results(void)
     CHECK_INT(m.pend_n, 0);
     CHECK_INT(m.cnt.tx_status_timeout, 2);
 
-    /* Historical destinations can fill the static table even after their lost peer slots are reused. */
+    /* The static table of awaited statuses can fill up (24 destinations, none heard from): nothing more is sent, nothing is
+     * sent untracked. The markers are built directly: with the reclaim after SW_CFG_STATUS_LOST_MS they cannot pile up over
+     * minutes any more, only within one such window. */
     fk_start(&f, &m, &c);
+    sw_mesh_set_id(&m, "SELF");
     for (unsigned j = 0; j < SW_CFG_PENDING_MAX; j++) {
-        sw_mesh_set_id(&m, "SELF");
-        uint8_t mac[SW_MAC_LEN] = {2,0,0,0,0,(uint8_t)(j + 1)};
-        n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "PEER", 0, NULL, 0);
-        sw_mesh_on_radio_rx(&m, mac, -50, buf, n);
-        CHECK_INT(sw_mesh_send(&m, mac, data, 2, NULL), SW_MESH_OK);
-        sw_mesh_set_id(&m, ""); /* no internal TX while expiring this peer */
-        f.now += c.peer_timeout_ms + 1;
-        sw_mesh_tick(&m);
+        sw_pend_t *e = &m.pend[m.pend_n++];
+        memset(e, 0, sizeof *e);
+        e->dst[0] = 2; e->dst[5] = (uint8_t)(j + 1);
+        e->sent_ms = f.now;
     }
     CHECK_INT(m.pend_n, SW_CFG_PENDING_MAX);
-    sw_mesh_set_id(&m, "SELF");
     sent = f.nsent;
     CHECK_INT(sw_mesh_broadcast(&m, data, 2, &unchanged), SW_MESH_E_QUEUE_FULL);
     CHECK_INT(f.nsent, sent);
+    CHECK_INT(m.cnt.tx_pend_full, 1);
+    f.now += SW_CFG_STATUS_LOST_MS;                                /* none of them ever reports: all are reclaimed, the table is usable again */
+    CHECK_INT(sw_mesh_broadcast(&m, data, 2, &unchanged), SW_MESH_OK);
+    CHECK_INT(m.pend_n, 1);
+    CHECK_INT(m.cnt.tx_status_lost, SW_CFG_PENDING_MAX);
     CHECK_INT(sw_mesh_time_offset_ms(&m), 0);
     m.tb.offset = -1234;
     CHECK_INT(sw_mesh_time_offset_ms(&m), -1234);
     CHECK_INT(sw_mesh_time_now(&m), f.now - 1234);
+}
+
+/* F2b 1b: a radio send status that never arrives must not silence its destination for good. After SW_CFG_STATUS_LOST_MS the
+ * engine removes the marker (tx_status_lost). Nothing is sent to that destination while it is blocked, so a status that
+ * turns up later still finds no frame to be attributed to (tx_status_nomatch). */
+static void test_status_lost(void)
+{
+    sw_mesh_cfg_t c;
+    sw_mesh_cfg_default(&c);
+    sw_mesh_t m;
+    fk_t f;
+    uint8_t buf[SW_AIR_FRAME_MAX];
+    const uint8_t data[] = "{}";
+    static const uint8_t bc[SW_MAC_LEN] = {255, 255, 255, 255, 255, 255};
+    CHECK(SW_CFG_STATUS_LOST_MS > SW_CFG_SENT_TIMEOUT_MS);          /* the deadline for `sent` comes first */
+    CHECK(SW_CFG_STATUS_LOST_MS < c.peer_timeout_ms);               /* and the destination is back before the peers give us up */
+
+    /* ---- broadcast: the status of the announce is lost, announces and state resume after SW_CFG_STATUS_LOST_MS ---- */
+    fk_start(&f, &m, &c);
+    sw_mesh_set_id(&m, "SELF");
+    sw_mesh_set_state(&m, data, 2);
+    uint32_t t0 = f.now;
+    sw_mesh_tick(&m);                                              /* the announce goes out; no status ever comes */
+    CHECK_INT(m.cnt.tx_announce, 1);
+    CHECK_INT(f.nsent, 1);
+    while ((uint32_t)(f.now - t0) < SW_CFG_STATUS_LOST_MS - SW_CFG_TICK_MS) {
+        f.now += SW_CFG_TICK_MS;
+        if ((f.now - t0) % 100 == 0) sw_mesh_set_state(&m, data, 2);   /* the Pi keeps feeding the state */
+        sw_mesh_tick(&m);
+    }
+    CHECK_INT(f.nsent, 1);                                         /* blocked: neither announces nor state, as before */
+    CHECK_INT(m.cnt.tx_status_lost, 0);
+    CHECK(m.cnt.tx_pend_full > 0);
+    f.now += SW_CFG_TICK_MS - 1;                                   /* 1 ms short of the limit: still blocked */
+    sw_mesh_tick(&m);
+    CHECK_INT(f.nsent, 1);
+    CHECK_INT(m.cnt.tx_status_lost, 0);
+    f.now++;                                                       /* exactly SW_CFG_STATUS_LOST_MS after the frame */
+    sw_mesh_set_state(&m, data, 2);
+    sw_mesh_tick(&m);
+    CHECK_INT(m.cnt.tx_status_lost, 1);
+    CHECK_INT(m.cnt.tx_announce, 2);                               /* the announce is back at once */
+    CHECK_INT(f.nsent, 2);
+    CHECK_INT(m.pend_n, 1);
+    sw_mesh_on_send_status(&m, bc, true);                          /* the new announce is acknowledged normally ... */
+    CHECK_INT(m.pend_n, 0);
+    CHECK_INT(m.cnt.tx_status_bcast_ok, 1);
+    CHECK_INT(m.cnt.tx_status_nomatch, 0);
+    f.now += SW_CFG_TICK_MS;
+    sw_mesh_set_state(&m, data, 2);
+    sw_mesh_tick(&m);
+    CHECK_INT(m.cnt.tx_state, 1);                                  /* ... and the state resumes */
+    sw_mesh_on_send_status(&m, bc, true);
+    CHECK_INT(m.cnt.tx_status_lost, 1);                            /* healthy again: nothing more is reclaimed */
+
+    /* a late status for the removed marker, before anything new was sent to that destination: counted, attributed to nothing */
+    fk_start(&f, &m, &c);
+    sw_mesh_set_id(&m, "SELF");
+    t0 = f.now;
+    sw_mesh_tick(&m);                                              /* announce, no status */
+    f.now += SW_CFG_STATUS_LOST_MS;
+    sw_mesh_on_send_status(&m, bc, true);                          /* the marker is reclaimed on the way in, the status finds nobody */
+    CHECK_INT(m.cnt.tx_status_lost, 1);
+    CHECK_INT(m.cnt.tx_status_nomatch, 1);
+    CHECK_INT(m.pend_n, 0);
+    CHECK_INT(f.sent_results, 0);
+    sw_mesh_tick(&m);                                              /* the engine resumes, and its frame is acknowledged by ITS status */
+    CHECK_INT(m.cnt.tx_announce, 2);
+    CHECK_INT(m.pend_n, 1);
+    sw_mesh_on_send_status(&m, bc, false);
+    CHECK_INT(m.pend_n, 0);
+    CHECK_INT(m.cnt.tx_status_nomatch, 1);
+
+    /* a status that arrives before the limit is an ordinary late status: the marker is consumed, nothing is counted as lost */
+    fk_start(&f, &m, &c);
+    sw_mesh_set_id(&m, "SELF");
+    sw_mesh_tick(&m);
+    f.now += SW_CFG_STATUS_LOST_MS - 1;
+    sw_mesh_on_send_status(&m, bc, true);
+    CHECK_INT(m.cnt.tx_status_lost, 0);
+    CHECK_INT(m.cnt.tx_status_nomatch, 0);
+    CHECK_INT(m.pend_n, 0);
+
+    /* ---- unicast: the API send gets `sent` ok:false at the deadline as before, the destination is usable after the limit ---- */
+    fk_start(&f, &m, &c);
+    sw_mesh_set_id(&m, "SELF");
+    size_t n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "A", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_A, -50, buf, n);
+    n = mk(buf, SW_AIR_ANNOUNCE, 0, 0, "B", 0, NULL, 0);
+    sw_mesh_on_radio_rx(&m, PEER_B, -50, buf, n);
+    m.next_announce_ms = f.now + 100000;                           /* no announces or state: only the unicast frames matter here */
+    m.next_state_ms = f.now + 100000;
+    t0 = f.now;
+    uint16_t seq1, seq2;
+    CHECK_INT(sw_mesh_send(&m, PEER_A, data, 2, &seq1), SW_MESH_OK);   /* its status never arrives */
+    CHECK_INT(sw_mesh_send(&m, PEER_B, data, 2, NULL), SW_MESH_OK);
+    sw_mesh_on_send_status(&m, PEER_B, true);                      /* another destination is independent */
+    CHECK_INT(f.sent_results, 1);
+    f.now += SW_CFG_SENT_TIMEOUT_MS;
+    sw_mesh_tick(&m);
+    CHECK_INT(f.sent_results, 2);                                  /* `sent` ok:false, tx_fail, once, at the deadline */
+    CHECK_INT(f.sent_seq, seq1);
+    CHECK(!f.sent_ok && f.sent_uni);
+    CHECK_INT(f.sent_reason, SW_SENT_TX_FAIL);
+    CHECK_INT(sw_mesh_send(&m, PEER_A, data, 2, NULL), SW_MESH_E_QUEUE_FULL);
+    f.now = t0 + SW_CFG_STATUS_LOST_MS - 1;
+    sw_mesh_tick(&m);
+    CHECK_INT(sw_mesh_send(&m, PEER_A, data, 2, NULL), SW_MESH_E_QUEUE_FULL);   /* up to the last millisecond */
+    CHECK_INT(m.cnt.tx_status_lost, 0);
+    f.now = t0 + SW_CFG_STATUS_LOST_MS;
+    sw_mesh_on_send_status(&m, PEER_A, true);                      /* the late ACK of the first frame: reclaimed, attributed to nothing */
+    CHECK_INT(m.cnt.tx_status_lost, 1);
+    CHECK_INT(m.cnt.tx_status_nomatch, 1);
+    CHECK_INT(f.sent_results, 2);                                  /* no second `sent` for seq1, and none for anyone else */
+    CHECK_INT(sw_mesh_send(&m, PEER_A, data, 2, &seq2), SW_MESH_OK);
+    CHECK(seq2 != seq1);
+    sw_mesh_on_send_status(&m, PEER_A, true);                      /* the second frame is acknowledged by its own status */
+    CHECK_INT(f.sent_results, 3);
+    CHECK_INT(f.sent_seq, seq2);
+    CHECK(f.sent_ok);
+    CHECK_INT(m.pend_n, 0);
+    CHECK_INT(m.cnt.tx_status_timeout, 1);                         /* only the first frame ever timed out */
 }
 
 static void test_identity_regressions(void)
@@ -1407,6 +1532,7 @@ void test_mesh_engine(void)
     test_empty_id_silence();
     test_send_api();
     test_sent_results();
+    test_status_lost();
     test_identity_regressions();
     test_rx();
     test_dup_id_once();
