@@ -21,7 +21,7 @@ which cannot be silenced on an ESP32). `env:esp32dev_meshtest` is a TEST-ONLY im
 | `components/ota/` | `esp_ota_*` backend, mbedTLS SHA-256, 30 s rollback deadline |
 | `src/` | `app_main`, UART0 HAL, `mesh_link.c` (the adapter's lock and wiring to the mesh task and the link task) |
 | `test/` | host unit tests (gcc, ASan/UBSan) + a host simulator |
-| `tools/` | `smoke.py` (v1), `smoke_v2.py` (v2), `ota_send.py`, `package.py`, `image_info.py`, `pio_version.py`, `devinfo.py`, `meshtest.py` (two-board radio test) |
+| `tools/` | `smoke.py` (v1), `smoke_v2.py` (v2), `pair_v2.py` (two-board UART v2 acceptance, release image), `ota_send.py`, `package.py`, `image_info.py`, `pio_version.py`, `devinfo.py`, `meshtest.py` (two-board radio test) |
 | `partitions.csv`, `sdkconfig.defaults` | 4 MB map, rollback, silent console |
 
 ## Toolchain (repo-local, nothing system-wide)
@@ -642,6 +642,20 @@ for P in $PORT_A $PORT_B; do .venv/bin/pio run -e esp32dev -t erase --upload-por
 `meshtest.py` stores the ids `MT_A` / `MT_B` on the two boards (NVS); the erase in step 4 removes them. In step 2, if a fault run
 leaves the image Y pending, `ota_send.py` itself confirms or rolls back as documented above; run `devinfo.py` to see which
 image is running before the next transfer.
+
+### Two-board UART v2 acceptance (F3b section 2) - release image on both boards
+
+Same safety rules as above (laptop USB only, `fuser` free, by-path ports). `tools/pair_v2.py` drives both boards at the same time with UART v2
+only (no test build): discovery after the second board starts, unicast and broadcast both ways (`sent` against the remote `rx`, data forwarded as
+written, 180 / 181 bytes), the state rate, RSSI and frame loss over a window, the receiver's gate, staleness, channels 1 / 13 and two TX powers
+(read back), a silent peer (`lost` stays listed, `joined` again), a quick reset of one board, a duplicate id and an id change. The ids are set to
+`PAIR_A` / `PAIR_B`; the mesh configuration is restored at the end. About 4 minutes with the default 60 s window. Opening a port resets the board,
+so what the open itself produces is not judged. Its logic is tested against two cross-wired fake boards (`test/test_pair_v2.py`, in `make tools-test`).
+```bash
+.venv/bin/python tools/pair_v2.py --port $PORT_A --port $PORT_B --window 60 --json /tmp/pair.json
+.venv/bin/python tools/pair_v2.py --port $PORT_B --only feed --to PAIR_A --seconds 120     # B alone: traffic for A while ota_send.py runs on A
+.venv/bin/python tools/pair_v2.py --port $PORT_A --port $PORT_B --only recover            # afterwards: A answers, sees B, traffic both ways
+```
 
 ### Cable-pull test (spec acceptance d) - manual, needs a person at the board
 
