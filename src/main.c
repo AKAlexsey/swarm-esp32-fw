@@ -9,6 +9,7 @@
 #include "identity.h"
 #include "mesh_esp.h"
 #include "ota_backend.h"
+#include "sw_mesh_cfg.h"
 #include "sw_session.h"
 #if SW_MESHTEST
 #include "mesh_dbg.h"
@@ -18,7 +19,7 @@
 
 #define LINK_TASK_STACK  8192     /* all big buffers are static: no 4 KB arrays on a task stack */
 #define LINK_TASK_PRIO   5
-#define READ_TIMEOUT_MS  20       /* also the cadence of the OTA silence check */
+#define READ_TIMEOUT_MS  20       /* the read slice without a running mesh and during an OTA; also the cadence of the OTA silence check */
 #define HELLO_MESH_WAIT_MS  1500  /* `hello` waits at most this long for the radio bring-up result (caps), contract 3: hello <= 3 s after reset */
 #define HELLO_MESH_POLL_MS  10
 
@@ -52,8 +53,12 @@ static void link_task(void *arg)
 #if SW_MESHTEST
         const uint32_t wait_ms = READ_TIMEOUT_MS;
 #else
-        /* mesh lines waiting: do not sit in the read for 20 ms, the writes below pace the loop (about 25 ms per 290-byte line) */
-        const uint32_t wait_ms = mesh_link_pending() ? 0 : READ_TIMEOUT_MS;
+        /* Lines waiting: do not wait in the read, the writes below pace the loop (about 26 ms per 300-byte line). Otherwise a SHORT slice
+         * while the mesh runs: uart_read_bytes() returns one slice after the last byte it got, and a reply queued by the mesh task
+         * is noticed at the end of the slice, so the slice is a term of the `sent` budget twice (a `send` coming in, its `sent` going
+         * out: SW_CFG_LINK_READ_MS in sw_mesh_cfg.h). During an OTA the mesh is paused and the 20 ms cadence is back. */
+        const uint32_t wait_ms = mesh_link_pending() ? 0
+                               : (mesh_link_running() && !sw_session_ota_active(&s_session)) ? SW_CFG_LINK_READ_MS : READ_TIMEOUT_MS;
 #endif
         int n = hal_esp_uart_read(s_rx, sizeof s_rx, wait_ms);
         if (n > 0) {
@@ -66,15 +71,14 @@ static void link_task(void *arg)
         }
         sw_session_tick(&s_session);
 #if !SW_MESHTEST
-        /* The link task is the ONLY writer of UART0. Mesh lines (replies first) go out here, between the reads, at most two
-         * per loop so a ping or info reply never waits behind more than about 50 ms of them. During an OTA the adapter is
-         * paused and returns nothing: not a byte of mesh traffic can reach the transfer baud rate. */
-        for (int i = 0; i < 2 && !sw_session_ota_active(&s_session); i++) {
+        /* The link task is the ONLY writer of UART0. A mesh line (replies first) goes out here, between the reads, ONE per loop:
+         * a command that arrives meanwhile (a `send`, a ping) waits for at most one line (28 ms at the longest), not two. During an
+         * OTA the adapter is paused and returns nothing: not a byte of mesh traffic can reach the transfer baud rate. */
+        if (!sw_session_ota_active(&s_session)) {
             int len = mesh_link_poll(s_line, sizeof s_line);
-            if (len <= 0) {
-                break;
+            if (len > 0) {
+                g_hal_esp.tx(NULL, (const uint8_t *)s_line, (size_t)len);
             }
-            g_hal_esp.tx(NULL, (const uint8_t *)s_line, (size_t)len);
         }
 #endif
     }

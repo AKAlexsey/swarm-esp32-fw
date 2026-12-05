@@ -50,17 +50,36 @@ extern "C" {
 #define SW_CFG_TB_SHIFT_DEF         2
 /* send results (sw_mesh_sink_t.on_sent) */
 #define SW_CFG_PENDING_MAX          24         /* frames handed to the radio whose send status is still awaited */
-/* The `sent` budget, ALL in one place (contract 6: `sent` <= 100 ms after `send`; unicast: after the MAC ACK or its failure).
- * The engine is driven by one task that wakes at least every SW_CFG_TICK_MS (mesh_esp: MESH_ESP_LOOP_MS) and does, per
- * wake: radio frames, then commands, then tick(). Worst case from the moment the command is in the ring until `sent` is
- * emitted for a status that never comes:
- *     wait for the next wake that runs the command      <= 1 tick period
- *   + SW_CFG_SENT_TIMEOUT_MS                            (the engine's own deadline, measured from that wake)
- *   + wait for the first tick at or after the deadline  <= 1 tick period
- * so the deadline is the bound minus two tick periods. A status that DOES arrive is reported at once (no tick needed). */
+/* The `sent` budget, ALL in one place. Contract 6: `sent` <= SW_CFG_SENT_BOUND_MS after `send`, measured at the Pi: from the last
+ * byte of the `send` line reaching the ESP32 to the last byte of the `sent` line leaving it (a unicast `sent` follows the MAC ACK or
+ * its failure). The terms, worst case, in the order they happen:
+ *   intake   the link task is writing a line when the last byte arrives (SW_CFG_WIRE_MS(SW_CFG_LINK_LINE_MAX)); it then reads,
+ *            and ESP-IDF's uart_read_bytes() returns one read slice AFTER the last byte (it waits for more), then one loop pass
+ *                                                      = WIRE(LINE_MAX) + READ + PASS
+ *   command  the command waits for the next cycle of the mesh task (<= 1 tick period)
+ *   deadline SW_CFG_SENT_TIMEOUT_MS, measured from that cycle: no radio status after this long -> tx_fail
+ *   tick     the first tick at or after the deadline (<= 1 tick period)
+ *   wake     `sent` is queued; the link task is in a read slice (the adapter holds events back while a `send` is outstanding, so no
+ *            event line is being written)                              = READ + PASS
+ *   write    the `sent` line itself (<= SW_CFG_SENT_LINE_MAX bytes)    = WIRE(SENT_LINE_MAX)
+ * so the engine's deadline is the bound minus 2 tick periods minus SW_CFG_SENT_LINK_MS. A status that DOES arrive is reported
+ * at once (no tick needed). NOT covered, by design: a reply of another command queued ahead of `sent` (replies are FIFO: a Pi that
+ * pipelines `peers` and `send` pays for the `peers` lines first), a v1 reply the session writes directly, a UART with the event queue
+ * 75 % full (uart_drops are happening: the adapter stops holding events back), and the scheduling of the link task itself (a Wi-Fi
+ * task running longer than a read slice; F3b measures loop_gap_ms_max). The model test is test_uart_v2.c `sent_at_the_wire`.
+ * Everything that moves a number here moves the deadline with it, and the test pins the sum. */
 #define SW_CFG_TICK_MS              10         /* the engine's tick period (upper bound); the glue's loop must not be slower */
-#define SW_CFG_SENT_BOUND_MS        100        /* contract 6: `send` -> `sent` */
-#define SW_CFG_SENT_TIMEOUT_MS      (SW_CFG_SENT_BOUND_MS - 2 * SW_CFG_TICK_MS)   /* 80: no radio status after this long -> tx_fail */
+#define SW_CFG_SENT_BOUND_MS        100        /* contract 6: `send` -> `sent` at the wire */
+#define SW_CFG_UART_BAUD            115200     /* the baud of every mesh line (an OTA pauses the mesh) */
+#define SW_CFG_WIRE_MS(bytes)       ((((bytes) * 10u * 1000u) + SW_CFG_UART_BAUD - 1u) / SW_CFG_UART_BAUD)   /* 8N1: 10 bits per byte, rounded up */
+#define SW_CFG_LINK_READ_MS         2          /* the link task's UART read slice while the mesh runs (src/main.c); 20 during an OTA */
+#define SW_CFG_LINK_PASS_MS         1          /* the rest of one link-loop pass (session tick, poll) */
+#define SW_CFG_LINK_LINE_MAX        320        /* the longest line the link task can be writing in front of a command: one event (SW_UART_EVT_MAX) */
+#define SW_CFG_SENT_LINE_MAX        80         /* the longest `sent` line (test: 77 bytes) */
+#define SW_CFG_SENT_LINK_MS         (SW_CFG_WIRE_MS(SW_CFG_LINK_LINE_MAX) + 2 * (SW_CFG_LINK_READ_MS + SW_CFG_LINK_PASS_MS) + \
+                                     SW_CFG_WIRE_MS(SW_CFG_SENT_LINE_MAX))   /* 28 + 6 + 7 = 41 */
+#define SW_CFG_SENT_QUEUE_BOUND_MS  (SW_CFG_SENT_BOUND_MS - SW_CFG_SENT_LINK_MS)       /* 59: command in the adapter -> `sent` queued */
+#define SW_CFG_SENT_TIMEOUT_MS      (SW_CFG_SENT_QUEUE_BOUND_MS - 2 * SW_CFG_TICK_MS)  /* 39: no radio status after this long -> tx_fail */
 _Static_assert(SW_CFG_SENT_TIMEOUT_MS > 2 * SW_CFG_TICK_MS, "the send-status deadline must leave room for a real MAC ACK");
 /* A radio send status that never arrives. ESP-NOW reports every send within a few milliseconds, so after SW_CFG_STATUS_LOST_MS
  * (counted from the moment the frame was handed to the radio, and necessarily later than the `sent` deadline above) the callback

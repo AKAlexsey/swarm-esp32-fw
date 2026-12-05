@@ -258,6 +258,25 @@ void sw_mesh_uart_pause(sw_mesh_uart_t *u, bool paused)
     unlock(u);
 }
 
+/* A `send` is on its way (in the command ring, or sent and not yet answered): its `sent` is due within the contract's 100 ms, measured
+ * at the wire, so the link task must not start a long event line meanwhile (sw_mesh_cfg.h, "The `sent` budget"). Not while the event
+ * queue is 75 % full: then the UART is overloaded already, uart_drops are counted, and events must keep moving. Caller holds the lock. */
+static bool hold_events(const sw_mesh_uart_t *u)
+{
+    if (u->eix.n >= SW_UART_EVT_DROP_AT) {
+        return false;
+    }
+    if (u->sends != 0) {
+        return true;
+    }
+    for (unsigned i = 0; i < u->ring_n; i++) {
+        if (u->ring[(u->ring_head + i) % SW_UART_CMD_DEPTH].kind == SW_CMD_SEND) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int sw_mesh_uart_poll(sw_mesh_uart_t *u, char *out, size_t cap)
 {
     int n = 0;
@@ -270,7 +289,7 @@ int sw_mesh_uart_poll(sw_mesh_uart_t *u, char *out, size_t cap)
                 memcpy(out, r->data, (size_t)n);
                 (void)ix_take(&u->rix, 0);
             }
-        } else if (u->eix.n != 0) {
+        } else if (u->eix.n != 0 && !hold_events(u)) {
             sw_uart_evt_t *e = &u->evt[u->eix.order[0]];
             if (e->len <= cap) {
                 n = e->len;
@@ -292,7 +311,7 @@ int sw_mesh_uart_poll(sw_mesh_uart_t *u, char *out, size_t cap)
 bool sw_mesh_uart_pending(sw_mesh_uart_t *u)
 {
     lock(u);
-    bool p = !u->paused && (u->rix.n != 0 || u->eix.n != 0);
+    bool p = !u->paused && (u->rix.n != 0 || (u->eix.n != 0 && !hold_events(u)));
     unlock(u);
     return p;
 }

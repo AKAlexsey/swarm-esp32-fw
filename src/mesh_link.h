@@ -21,6 +21,8 @@ extern const sw_mesh_link_t g_mesh_link;
 /* Link task: the next line to write to UART0, 0 if none (or paused for an OTA). cap must be SW_MSG_MAX. */
 int  mesh_link_poll(char *out, size_t cap);
 bool mesh_link_pending(void);
+/* The radio is up and the adapter is serving the mesh (what `caps` says): the link task uses its short read slice then. */
+bool mesh_link_running(void);
 
 #ifdef __cplusplus
 }

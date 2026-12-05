@@ -15,6 +15,9 @@
  *            commands. They go first, as v1 replies do, and are never dropped: a command is only executed when the queue has
  *            room for everything it can produce (a send also reserves its `sent`).
  *   events   `rx`, `peer`, the dup_id `error`, the 5 s `status` (never dropped, see below) and `peer_state` (droppable).
+ *            While a `send` is on its way (in the command ring, or sent and not yet answered by `sent`) sw_mesh_uart_poll() hands out
+ *            replies only: the link task is then idle when `sent` is queued and writes it at once (the `sent` budget, sw_mesh_cfg.h).
+ *            The hold ends by itself when `sent` is queued, and never applies once the event queue is 75 % full.
  *            The event queue has SW_UART_EVT_DEPTH slots; once it is 75 % full the OLDEST `peer_state` lines are dropped
  *            and counted in uart_drops, and a new `peer_state` never takes a slot above that mark, so a flood of states
  *            can never push out an `rx`. Reliable lines may use every slot (evicting a queued state if needed).

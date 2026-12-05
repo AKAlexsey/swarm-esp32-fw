@@ -75,3 +75,8 @@ bool mesh_link_pending(void)
 {
     return s_ready && sw_mesh_uart_pending(&s_mu);
 }
+
+bool mesh_link_running(void)
+{
+    return s_ready && mesh_esp_running();
+}

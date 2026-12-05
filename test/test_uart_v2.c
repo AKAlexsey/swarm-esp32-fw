@@ -559,7 +559,8 @@ static void adapter_send(void)
 }
 
 /* Contract 6: `sent` <= 100 ms after `send`, also when the MAC status never comes (a lost ACK is not even reported by the radio).
- * One trial: the command arrives `a` ms after a mesh-task cycle (the cycle that runs it is the next one), the cycles then follow
+ * This part is the adapter's: the command to the `sent` line QUEUED, within SW_CFG_SENT_QUEUE_BOUND_MS (the UART link's share is
+ * `sent_at_the_wire` below). One trial: the command arrives `a` ms after a mesh-task cycle (the cycle that runs it is the next one), the cycles then follow
  * at the given gaps (each <= SW_CFG_TICK_MS, the task's promise). Returns the ms from the arrival to the `sent` line. */
 static uint32_t lost_ack_latency(uint32_t a, const uint8_t *gaps, size_t ngaps, int rid)
 {
@@ -602,9 +603,16 @@ static void adapter_sent_latency(void)
     G.auto_ack = false;                                          /* the radio never reports: a lost ACK */
     ack_all();
 
-    /* the budget itself: the deadline plus two tick periods is the contract's bound */
-    CHECK_INT(SW_CFG_SENT_TIMEOUT_MS + 2 * SW_CFG_TICK_MS, SW_CFG_SENT_BOUND_MS);
+    /* the budget itself: the deadline plus two tick periods plus the UART link's share is the contract's bound (the pinned numbers
+     * are the ones the README quotes: change them there too) */
+    CHECK_INT(SW_CFG_SENT_TIMEOUT_MS + 2 * SW_CFG_TICK_MS + SW_CFG_SENT_LINK_MS, SW_CFG_SENT_BOUND_MS);
     CHECK_INT(SW_CFG_SENT_BOUND_MS, 100);
+    CHECK_INT(SW_CFG_SENT_LINK_MS, 41);
+    CHECK_INT(SW_CFG_SENT_QUEUE_BOUND_MS, 59);
+    CHECK_INT(SW_CFG_SENT_TIMEOUT_MS, 39);
+    CHECK_INT(SW_CFG_WIRE_MS(SW_CFG_LINK_LINE_MAX), 28);
+    CHECK_INT(SW_CFG_WIRE_MS(SW_CFG_SENT_LINE_MAX), 7);
+    CHECK(SW_CFG_LINK_LINE_MAX >= SW_UART_EVT_MAX);              /* an event slot is the longest line in front of a command */
 
     /* every arrival phase against an exact 10 ms cycle */
     uint8_t exact[40];
@@ -616,21 +624,20 @@ static void adapter_sent_latency(void)
         worst = e > worst ? e : worst;
         best = e < best ? e : best;
     }
-    CHECK(worst <= SW_CFG_SENT_BOUND_MS);
+    CHECK(worst <= SW_CFG_SENT_QUEUE_BOUND_MS);
     CHECK(best >= SW_CFG_SENT_TIMEOUT_MS);
 
-    /* the adversarial cadence: the command waits a full period (arrives just after a cycle, which runs it one period later),
-     * then the cycles are as slow as the promise allows and one lands 1 ms short of the deadline, the next one period later:
-     * the deadline plus (period - 1) after the run, plus the wait before it = bound - 1 */
+    /* the adversarial cadence: the command waits a full period (arrives just after a cycle, which runs it one period later), then the
+     * cycles are as slow as the promise allows and one lands 1 ms short of the deadline, the next one period later: the deadline plus
+     * (period - 1) after the run, plus the wait before it = bound - 1 */
     uint8_t adv[40];
     memset(adv, SW_CFG_TICK_MS, sizeof adv);
-    adv[0] = SW_CFG_TICK_MS;                                     /* the run cycle */
-    unsigned k = 1;
-    for (uint32_t t = 0; t + SW_CFG_TICK_MS < SW_CFG_SENT_TIMEOUT_MS; t += SW_CFG_TICK_MS) k++;
-    adv[k] = SW_CFG_TICK_MS - 1;                                 /* realign: a tick at deadline - 1 ... */
+    unsigned k = 1, cum = 0;                                     /* adv[0]: the run cycle */
+    while (cum + SW_CFG_TICK_MS <= SW_CFG_SENT_TIMEOUT_MS - 1) { k++; cum += SW_CFG_TICK_MS; }
+    adv[k] = (uint8_t)(SW_CFG_SENT_TIMEOUT_MS - 1 - cum);        /* a tick at deadline - 1 ... */
     announce(PA, "DRONE_2");
     uint32_t adversarial = lost_ack_latency(0, adv, sizeof adv, 200);
-    CHECK_INT(adversarial, SW_CFG_SENT_BOUND_MS - 1);
+    CHECK_INT(adversarial, SW_CFG_SENT_QUEUE_BOUND_MS - 1);
 
     /* random arrivals and random cycle gaps within the promise: never above the bound, never before the deadline */
     uint32_t seed = 12345, over = 0, early = 0;
@@ -643,11 +650,214 @@ static void adapter_sent_latency(void)
         seed = seed * 1664525u + 1013904223u;
         announce(PA, "DRONE_2");
         uint32_t e = lost_ack_latency((seed >> 16) % (SW_CFG_TICK_MS + 1), g, sizeof g, 300 + i % 100);
-        over += e > SW_CFG_SENT_BOUND_MS;
+        over += e > SW_CFG_SENT_QUEUE_BOUND_MS;
         early += e < SW_CFG_SENT_TIMEOUT_MS;
     }
     CHECK_INT(over, 0);
     CHECK_INT(early, 0);
+}
+
+/* ---- `sent` at the wire (contract 6, F2b item 5). A model of the ESP32's two tasks in simulated milliseconds around the REAL adapter:
+ *   mesh task  cycles at the given gaps (each <= SW_CFG_TICK_MS) and runs sw_mesh_uart_cycle(); the radio's send status never comes
+ *              (the lost ACK, the worst case) or comes `ack_after` ms after the frame
+ *   link task  as in src/main.c: read (0 ms when a line is pending, else SW_CFG_LINK_READ_MS; ESP-IDF's uart_read_bytes() returns one
+ *              slice AFTER the last byte it got, also when that byte was already waiting), SW_CFG_LINK_PASS_MS of session work, feed
+ *              (a received `send` is submitted), then ONE polled line is written (SW_CFG_WIRE_MS of its length: an event line is charged
+ *              the longest one, SW_CFG_LINK_LINE_MAX, in one of four, else a random 100..320 bytes, so the link's phase is anything)
+ *   wire       the last byte of the `send` line reaches the ESP32 at T = ts; the measure ends with the last byte of the `sent` line
+ * `busy`: event lines (rx of the longest size) keep arriving, so the link task is writing all the time.
+ * At the same instant the link task goes first (the pessimistic order). Returns ms from ts to the end of the `sent` line. */
+static uint16_t wire_useq = 1000;
+static uint32_t wire_rng = 99;
+static void wire_inject(void)
+{
+    static char p[181];
+    if (p[0] == 0) { memset(p, 'x', 180); memcpy(p, "{\"v\":\"", 6); p[178] = '"'; p[179] = '}'; }
+    radio(PA, -128, SW_AIR_MSG, SW_AIR_F_UNICAST, wire_useq++, "PEER_ID_SIXTEEN_", p, 180, 0);
+}
+
+static uint32_t wire_trial(uint32_t ts, uint32_t phase, const uint8_t *gaps, size_t ngaps, bool busy, uint32_t ack_after, int rid)
+{
+    char cmd[128];
+    snprintf(cmd, sizeof cmd, "{\"cmd\":\"send\",\"to\":\"PEER_ID_SIXTEEN_\",\"data\":{\"m\":1},\"rid\":%d}", rid);
+    sw_cmd_t c; sw_perr_t e;
+    CHECK_INT(parse(cmd, &c, &e), SW_PERR_NONE);
+    if (G.radio_n > 200) { ack_all(); G.radio_n = G.acked = 0; }
+    announce(PA, "PEER_ID_SIXTEEN_");
+    G.ack_ok = true;
+    char l[520];
+    while (sw_mesh_uart_poll(&G.u, l, sizeof l) > 0) { }           /* a clean queue */
+    G.nlines = 0;
+
+    enum { L_READ, L_PASS, L_WRITE } ls = L_READ;
+    uint32_t base = G.now, next_cycle = phase, k = 0, rd_until = 0, wait = 0, pass_until = 0, wr_until = 0, frame_at = 0, sent_end = 0;
+    bool entered = false, in_buf = false, got = false, framed = false, done = false;
+    for (uint32_t T = 0; T < 400 && !done; T++) {
+        G.now = base + T;
+        if (busy) while (G.u.eix.n < 3) wire_inject();
+        if (T == ts) {
+            if (ls == L_READ && entered) { got = true; rd_until = T + wait; }   /* arrives during the read: the slice starts again */
+            else in_buf = true;                                                 /* the link task is busy: it is waiting in the driver */
+        }
+        for (bool again = true; again;) {
+            again = false;
+            if (ls == L_READ) {
+                if (!entered) {
+                    entered = true;
+                    wait = sw_mesh_uart_pending(&G.u) ? 0 : SW_CFG_LINK_READ_MS;
+                    if (in_buf) { got = true; in_buf = false; }
+                    rd_until = T + wait;
+                }
+                if (T >= rd_until) { ls = L_PASS; pass_until = T + SW_CFG_LINK_PASS_MS; again = true; }
+            } else if (ls == L_PASS) {
+                if (T >= pass_until) {
+                    if (got) { CHECK(sw_mesh_uart_submit(&G.u, &c)); got = false; }
+                    int n = sw_mesh_uart_poll(&G.u, l, sizeof l);
+                    if (n > 0) {
+                        l[n - 1] = 0;
+                        bool is_sent = has_str(l, "evt", "sent");
+                        if (is_sent) {
+                            CHECK(n <= SW_CFG_SENT_LINE_MAX);
+                            CHECK(has_int(l, "rid", rid));
+                            CHECK(ack_after != 0 ? has_str(l, "reason", "tx_fail") == false : has_str(l, "reason", "tx_fail"));
+                            wr_until = T + SW_CFG_WIRE_MS((uint32_t)n);
+                            sent_end = wr_until;
+                            done = true;
+                        } else {
+                            CHECK(n <= SW_CFG_LINK_LINE_MAX);
+                            wire_rng = wire_rng * 1664525u + 1013904223u;       /* the longest line, or any other length: the link's phase moves */
+                            uint32_t len = (wire_rng >> 24) < 64 ? SW_CFG_LINK_LINE_MAX : 100 + (wire_rng >> 8) % (SW_CFG_LINK_LINE_MAX - 99);
+                            wr_until = T + SW_CFG_WIRE_MS(len);
+                        }
+                        ls = L_WRITE;
+                    } else {
+                        ls = L_READ; entered = false; again = true;
+                    }
+                }
+            } else if (T >= wr_until) {
+                ls = L_READ; entered = false; again = true;
+            }
+        }
+        if (done) break;
+        if (T == next_cycle) {
+            sw_mesh_uart_cycle(&G.u);
+            next_cycle += k < ngaps ? gaps[k] : SW_CFG_TICK_MS;
+            k++;
+        }
+        if (ack_after != 0 && G.radio_n > G.acked) {                 /* the radio reports the frame ack_after ms after it left */
+            if (!framed) { framed = true; frame_at = T; }
+            if (T >= frame_at + ack_after) { ack_all(); framed = false; }
+        }
+    }
+    CHECK(done);
+    G.ack_ok = true;
+    ack_all();                                                       /* the late status drains the marker and says nothing */
+    return done ? sent_end - ts : 0xFFFFFFFFu;
+}
+
+static void sent_at_the_wire(void)
+{
+    setup("OWN_ID_SIXTEEN_Z");
+    run(100);
+    announce(PA, "PEER_ID_SIXTEEN_");
+    run(20);
+    G.auto_ack = false;
+    ack_all();
+
+    uint8_t gaps[40];
+    uint32_t worst_busy = 0, worst_idle = 0, best = 0xFFFFFFFFu, over = 0, trials = 0, seed = 777;
+    for (int pattern = 0; pattern < 46; pattern++) {
+        for (unsigned j = 0; j < sizeof gaps; j++) {
+            if (pattern < 26) {                                       /* an exact cycle with ONE short gap (8 or 9 ms) at position 0..12 */
+                gaps[j] = (uint8_t)(j == (unsigned)(pattern % 13) ? SW_CFG_TICK_MS - 1 - (unsigned)(pattern / 13) : SW_CFG_TICK_MS);
+            } else { seed = seed * 1664525u + 1013904223u; gaps[j] = (uint8_t)(1 + (seed >> 16) % SW_CFG_TICK_MS); }       /* random, each <= tick */
+        }
+        for (int busy = 0; busy < 2; busy++) {
+            for (uint32_t phase = 1; phase <= SW_CFG_TICK_MS; phase++) {
+                for (uint32_t ts = 0; ts < 62; ts += pattern < 26 ? 1 : 4) {
+                    uint32_t e = wire_trial(ts, phase, gaps, sizeof gaps, busy != 0, 0, 5000 + (int)(trials % 4000));
+                    trials++;
+                    over += e > SW_CFG_SENT_BOUND_MS;
+                    if (busy) { if (e > worst_busy) worst_busy = e; } else if (e > worst_idle) worst_idle = e;
+                    if (e < best) best = e;
+                }
+            }
+        }
+    }
+    printf("  `sent` at the wire: %u trials, worst %u ms with the link busy, %u ms with no event traffic (bound %d, deadline %d ms)\n",
+           trials, worst_busy, worst_idle, SW_CFG_SENT_BOUND_MS, SW_CFG_SENT_TIMEOUT_MS);
+    CHECK_INT(over, 0);                                              /* the bound holds at the wire, link busy or not */
+    CHECK(worst_busy <= SW_CFG_SENT_BOUND_MS);
+    CHECK(worst_busy >= SW_CFG_SENT_BOUND_MS - 10);                  /* and the test is not vacuous: the worst case comes close to it */
+    CHECK(best >= SW_CFG_SENT_TIMEOUT_MS);                           /* a lost ACK is never reported before its deadline */
+
+    /* a status that arrives: `sent` as soon as it is known; the link busy or idle, a few ms later at most */
+    uint32_t worst_ack = 0;
+    for (uint32_t ts = 0; ts < 62; ts++) {
+        for (uint32_t phase = 1; phase <= SW_CFG_TICK_MS; phase++) {
+            uint8_t exact[40];
+            memset(exact, SW_CFG_TICK_MS, sizeof exact);
+            uint32_t e = wire_trial(ts, phase, exact, sizeof exact, true, 3, 9000 + (int)ts);
+            if (e > worst_ack) worst_ack = e;
+        }
+    }
+    printf("  `sent` at the wire with a MAC ACK 3 ms after the frame, link busy: worst %u ms\n", worst_ack);
+    CHECK(worst_ack <= SW_CFG_SENT_BOUND_MS - 40);
+    G.auto_ack = true;
+}
+
+/* The hold-back that makes it so: while a `send` is on its way the adapter hands out replies only, and gives the events back by itself. */
+static void events_held_while_a_send_is_on_its_way(void)
+{
+    setup("DRONE_1");
+    run(100);
+    announce(PA, "DRONE_2");
+    run(20);
+    clear_lines();
+    char l[520];
+    G.auto_ack = false;
+    ack_all();
+    announce(PB, "DRONE_3");
+    run(20);
+    clear_lines();
+    msg(PB, "DRONE_3", false, "{\"b\":1}", 7);                       /* an event is waiting */
+    CHECK(sw_mesh_uart_pending(&G.u));
+    submit("{\"cmd\":\"send\",\"to\":\"DRONE_2\",\"data\":{},\"rid\":1}");
+    CHECK(!sw_mesh_uart_pending(&G.u));                              /* a send in the ring: held, and the link task is told nothing is pending */
+    CHECK_INT(sw_mesh_uart_poll(&G.u, l, sizeof l), 0);
+    submit("{\"cmd\":\"set_state\",\"data\":{\"a\":1}}");
+    sw_mesh_uart_cycle(&G.u);                                        /* the send runs, the radio keeps its status: still outstanding */
+    CHECK_INT(G.u.sends, 1);
+    CHECK(!sw_mesh_uart_pending(&G.u));
+    CHECK_INT(sw_mesh_uart_poll(&G.u, l, sizeof l), 0);
+    G.ack_ok = true;
+    ack_all();                                                       /* the status: `sent` goes first, then the held event is released */
+    CHECK(sw_mesh_uart_pending(&G.u));
+    int n = sw_mesh_uart_poll(&G.u, l, sizeof l);
+    CHECK(n > 0 && strstr(l, "\"evt\":\"sent\"") != NULL);
+    n = sw_mesh_uart_poll(&G.u, l, sizeof l);
+    CHECK(n > 0 && strstr(l, "\"evt\":\"rx\"") != NULL);
+    G.auto_ack = true;
+    clear_lines();
+
+    /* an overloaded UART (event queue 75 % full) is not held: the events must keep moving */
+    G.auto_ack = false;
+    for (int i = 0; i < SW_UART_EVT_DROP_AT; i++) {
+        G.now += 130;
+        msg(PB, "DRONE_3", false, "{\"b\":1}", 7);
+        sw_mesh_uart_cycle(&G.u);
+    }
+    CHECK(G.u.eix.n >= SW_UART_EVT_DROP_AT - 1);
+    submit("{\"cmd\":\"send\",\"to\":\"DRONE_2\",\"data\":{},\"rid\":2}");
+    if (G.u.eix.n < SW_UART_EVT_DROP_AT) msg(PB, "DRONE_3", false, "{\"b\":2}", 7);
+    CHECK(G.u.eix.n >= SW_UART_EVT_DROP_AT);
+    CHECK(sw_mesh_uart_pending(&G.u));                               /* not held */
+    CHECK(sw_mesh_uart_poll(&G.u, l, sizeof l) > 0);
+    G.ack_ok = true;
+    G.auto_ack = true;
+    run(200);
+    while (sw_mesh_uart_poll(&G.u, l, sizeof l) > 0) { }
+    clear_lines();
 }
 
 static void adapter_config_status(void)
@@ -1259,7 +1469,7 @@ static void worst_case_sizes(void)
     worst("peer joined", sw_fmt_peer(b, SW_UART_EVT_MAX, id16, mac, true), SW_UART_EVT_MAX);
     worst("peer lost", sw_fmt_peer(b, SW_UART_EVT_MAX, id16, mac, false), SW_UART_EVT_MAX);
     worst("error dup_id", sw_fmt_dup_id(b, SW_UART_EVT_MAX, id16, mac), SW_UART_EVT_MAX);
-    worst("sent", sw_fmt_sent(b, 512, 65535, false, "queue_full", 2147483647), 512);
+    worst("sent", sw_fmt_sent(b, 512, 65535, false, "queue_full", 2147483647), SW_CFG_SENT_LINE_MAX);   /* the `sent` budget counts on it */
 
     sw_mesh_cfg_t cfg;
     sw_mesh_cfg_default(&cfg);
@@ -1540,6 +1750,8 @@ void test_uart_v2(void)
     rx_to_field();
     adapter_send();
     adapter_sent_latency();
+    sent_at_the_wire();
+    events_held_while_a_send_is_on_its_way();
     adapter_config_status();
     adapter_state_id();
     adapter_dup_id();
