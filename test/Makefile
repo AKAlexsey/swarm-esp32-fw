@@ -9,7 +9,7 @@ LIB     := $(wildcard $(SRC)/*.c)
 LIBOBJ  := $(patsubst $(SRC)/%.c,build/lib_%.o,$(LIB))
 MESHSRC := $(wildcard $(MESHDIR)/*.c)
 MESHOBJ := $(patsubst $(MESHDIR)/%.c,build/mesh_%.o,$(MESHSRC))
-TESTOBJ := $(patsubst %.c,build/t_%.o,test_main.c test_core.c test_session.c test_uart_v2.c test_ota_backend.c sha256.c test_mesh_air.c test_mesh_peers.c test_mesh_engine.c test_mesh_sim.c mesh_sim.c test_mesh_fuzz.c)
+TESTOBJ := $(patsubst %.c,build/t_%.o,test_main.c test_core.c test_session.c test_uart_v2.c test_ota_backend.c sha256.c test_mesh_air.c test_mesh_peers.c test_mesh_engine.c test_mesh_sim.c mesh_sim.c test_idslot.c test_mesh_fuzz.c)
 OTA     := ../components/ota
 IDENT   := ../components/identity
 # ota_backend.c is ESP-IDF code: built here against the fake headers in stubs/ and checked by test_ota_backend.c
@@ -61,7 +61,7 @@ COVSRC := $(wildcard $(MESHDIR)/*.c)
 coverage:
 	rm -rf build_cov && mkdir build_cov
 	$(CC) -std=c11 -O0 -g --coverage -DMESH_ONLY -Wall -Wextra -Werror -Wno-sign-compare -I$(MESHDIR)/include -I. \
-	    $(COVSRC) test_main.c test_mesh_air.c test_mesh_peers.c test_mesh_engine.c test_mesh_sim.c mesh_sim.c \
+	    $(COVSRC) test_main.c test_mesh_air.c test_mesh_peers.c test_mesh_engine.c test_mesh_sim.c mesh_sim.c test_idslot.c \
 	    test_mesh_fuzz.c -o build_cov/run_cov
 	cd build_cov && ./run_cov | tail -3
 	gcov -b -o build_cov build_cov/run_cov-sw_*.gcda | grep -A4 "File '.*components/mesh/sw_"; mv -f sw_*.gcov build_cov/ 2>/dev/null; true
@@ -73,6 +73,6 @@ coverage-link:
 	$(CC) -std=c11 -O0 -g --coverage -Wall -Wextra -Werror -Wno-sign-compare -I$(SRC)/include -I$(MESHDIR)/include -I. -Istubs \
 	    -I$(OTA)/include -I$(IDENT)/include $(wildcard $(SRC)/*.c) $(wildcard $(MESHDIR)/*.c) $(OTA)/ota_backend.c sha256.c mesh_sim.c \
 	    test_main.c test_core.c test_session.c test_uart_v2.c test_ota_backend.c test_mesh_air.c test_mesh_peers.c test_mesh_engine.c \
-	    test_mesh_sim.c test_mesh_fuzz.c -o build_cov_link/run_cov
+	    test_mesh_sim.c test_idslot.c test_mesh_fuzz.c -o build_cov_link/run_cov
 	cd build_cov_link && ./run_cov | tail -2
 	cd build_cov_link && gcov -b run_cov-sw_*.gcda | grep -A4 "File '.*components/link/sw_"

@@ -34,6 +34,7 @@ int main(int argc, char **argv)
     RUN(test_mesh_peers);
     RUN(test_mesh_engine);
     RUN(test_mesh_sim);
+    RUN(test_idslot);
     RUN(test_mesh_fuzz);
     printf("\n%d checks, %d failures\n", t_checks, t_failures);
     return t_failures ? 1 : 0;

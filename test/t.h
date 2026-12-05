@@ -27,4 +27,5 @@ void test_mesh_air(void);
 void test_mesh_peers(void);
 void test_mesh_engine(void);
 void test_mesh_sim(void);
+void test_idslot(void);
 void test_mesh_fuzz(void);

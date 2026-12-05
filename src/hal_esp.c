@@ -40,8 +40,8 @@ static void h_baud(void *c, uint32_t baud) { (void)c; uart_set_baudrate(LINK_UAR
 static void h_flush(void *c) { (void)c; uart_flush_input(LINK_UART); }
 static uint32_t h_now(void *c) { (void)c; return (uint32_t)(esp_timer_get_time() / 1000); }
 static void h_ident(void *c, sw_ident_t *o) { (void)c; identity_fill(o); }
-/* The only link-layer hook the mesh needs: a persisted id also reaches the mesh task (through its command queue).
- * The reply to the Pi does not depend on the mesh: if the radio never came up, mesh_esp_set_id simply returns false. */
+/* The only link-layer hook the mesh needs: a persisted id also reaches the mesh task, through its id mailbox (F3c 1): recorded even
+ * while the radio is still coming up, and applied by the mesh task on its next loop. The reply to the Pi does not depend on the mesh. */
 static bool h_set_id(void *c, const char *id)
 {
     (void)c;

@@ -12,6 +12,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "sw_idslot.h"
 
 static const uint8_t BCAST[SW_MAC_LEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
@@ -30,7 +31,7 @@ typedef struct {
     bool     ok;
 } txs_item_t;
 
-typedef enum { CMD_SET_ID = 1, CMD_SET_STATE, CMD_SEND, CMD_BROADCAST, CMD_SET_RADIO } cmd_kind_t;
+typedef enum { CMD_SET_STATE = 1, CMD_SEND, CMD_BROADCAST, CMD_SET_RADIO } cmd_kind_t;
 
 typedef struct {
     uint8_t  kind;
@@ -59,6 +60,9 @@ static StackType_t         s_stack[MESH_ESP_TASK_STACK];
 static TaskHandle_t volatile s_task;          /* written once by the starter; the Wi-Fi callbacks only read it to wake the task */
 
 static portMUX_TYPE        s_mux = portMUX_INITIALIZER_UNLOCKED;
+/* The drone id on its way to the engine (F3c 1). NOT a command: it works whether or not the mesh is running yet and is never dropped
+ * because a queue is full. put() by any task, take() by the mesh task on every loop, both under s_mux. */
+static sw_idslot_t         s_idslot;
 static mesh_esp_stats_t    s_st;
 static mesh_esp_radio_t    s_radio;
 static mesh_esp_snapshot_t s_snap;
@@ -354,9 +358,6 @@ static void do_cmd(const cmd_item_t *c)
 {
     bool ok = true;
     switch (c->kind) {
-    case CMD_SET_ID:
-        ok = sw_mesh_set_id(&s_mesh, (const char *)c->data);
-        break;
     case CMD_SET_STATE:
         ok = sw_mesh_set_state(&s_mesh, c->data, c->len) == SW_MESH_OK;
         break;
@@ -405,6 +406,15 @@ static void mesh_task(void *arg)
         uint32_t since = now_ms() - last_tick;
         uint32_t left = since >= MESH_ESP_LOOP_MS ? 1 : MESH_ESP_LOOP_MS - since;
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(left));
+        /* the id first: whatever set_id stored while the radio was coming up (or while the command queue was full) is the id the engine
+         * must announce from this very loop on, and the commands below (set_state needs an id) see it */
+        char new_id[SW_ID_MAX + 1];
+        portENTER_CRITICAL(&s_mux);
+        bool have_id = sw_idslot_take(&s_idslot, new_id);
+        portEXIT_CRITICAL(&s_mux);
+        if (have_id && !sw_mesh_set_id(&s_mesh, new_id)) {
+            s_st.cmd_failed++;                 /* cannot happen: put() validated it */
+        }
         /* statuses first: they free destinations and complete `sent`; every one that was queued is delivered (the bound is
          * generous: statuses keep arriving while this runs) */
         txs_item_t ts;
@@ -557,14 +567,14 @@ static bool post(const cmd_item_t *c, uint32_t wait_ms)
 
 bool mesh_esp_set_id(const char *id)
 {
-    cmd_item_t c;
-    if (id == NULL || !sw_air_id_valid(id)) {
-        return false;
+    bool ok;
+    portENTER_CRITICAL(&s_mux);
+    ok = sw_idslot_put(&s_idslot, id);         /* validates; always recorded, running or not */
+    portEXIT_CRITICAL(&s_mux);
+    if (ok) {
+        wake_mesh_task();                      /* no-op until the task exists: its first loop takes the id anyway */
     }
-    memset(&c, 0, sizeof c);
-    c.kind = CMD_SET_ID;
-    strcpy((char *)c.data, id);
-    return post(&c, MESH_ESP_SET_ID_WAIT_MS);
+    return ok;
 }
 
 bool mesh_esp_set_state(const uint8_t *blob, size_t len)

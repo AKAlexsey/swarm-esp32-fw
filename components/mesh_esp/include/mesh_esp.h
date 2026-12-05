@@ -13,8 +13,8 @@
  *    MESH_ESP_LOOP_MS, and executes commands. Nothing else touches the engine.
  *  - Other tasks (the link task: set_id, later UART v2) call mesh_esp_set_id / _set_state / _send /
  *    _broadcast / _set_radio. These put a command into a second static queue and return at once (true = queued,
- *    false = not running, bad argument or queue full). The engine's verdict (no such peer, no id, ...) is only
- *    counted (stats.cmd_failed), not returned.
+ *    false = not running, bad argument or queue full). set_id is the exception (a mailbox, see mesh_esp_set_id).
+ *    The engine's verdict (no such peer, no id, ...) is only counted (stats.cmd_failed), not returned.
  *  - Counters and the radio read-back are copied out under a spinlock (mesh_esp_snapshot, mesh_esp_radio_info).
  *
  * Nothing here ever connects to an access point, and nothing here prints: the release build adds no UART0 output. */
@@ -55,7 +55,6 @@ _Static_assert(MESH_ESP_TXS_Q_DEPTH >= SW_CFG_PENDING_MAX, "the send-status queu
 #define MESH_ESP_TASK_STACK    5120   /* F2: the UART adapter runs in this task (second JSON validation, line formatting): +1 KB */
 #endif
 #endif
-#define MESH_ESP_SET_ID_WAIT_MS 50    /* set_id may wait this long for a free command slot: losing it would desynchronise the id */
 
 /* Called inside the mesh task, so they may read the engine but MUST NOT block and must not call the mesh_esp_* API
  * that queues (use the engine API directly in on_cycle). Both are optional. */
@@ -126,7 +125,10 @@ bool mesh_esp_radio_apply(const sw_mesh_cfg_t *c);
 int  mesh_esp_tx_power_dbm(void);
 
 /* Command API, safe from any task. */
-bool mesh_esp_set_id(const char *id);                                     /* "" or [A-Z0-9_]{1,16} */
+/* The id the engine must use: "" or [A-Z0-9_]{1,16}. Not a queued command: it is recorded in a one-slot mailbox (sw_idslot) that the mesh
+ * task empties on every loop, so it is never lost, whether the radio is still coming up, the command queue is full or the mesh never
+ * starts. The newest id wins. Returns false only for an invalid id. The id start() was given is replaced by it on the first loop. */
+bool mesh_esp_set_id(const char *id);
 bool mesh_esp_set_state(const uint8_t *blob, size_t len);                 /* 0..SW_AIR_STATE_MAX, 0 clears */
 bool mesh_esp_send(const uint8_t dst[SW_MAC_LEN], const uint8_t *payload, size_t len);   /* unicast, 0..243 */
 bool mesh_esp_broadcast(const uint8_t *payload, size_t len);

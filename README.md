@@ -485,11 +485,14 @@ more frames outstanding than it has slots, so a status can never be dropped by c
 The callbacks wake the mesh task with a task notification. One **mesh task** owns `sw_mesh_t`: it drains the status queue first (they free
 destinations and complete `sent`), then the receive queue, calls `on_radio_rx` / `on_send_status`, executes commands, runs `sw_mesh_tick` and the optional `on_cycle` hook, and wakes
 at least every `MESH_ESP_LOOP_MS` = `SW_CFG_TICK_MS` = 10 ms (the wait is the time left of the period, so ticks are at most 10 ms apart
-plus the loop's own work; the measured worst gap is `loop_gap_ms_max`). Other tasks call `mesh_esp_set_id / _set_state / _send / _broadcast / _set_radio`: they put a
-command into a second static queue and return at once (true = queued). `set_id` may wait up to 50 ms for a free slot
-(losing it would desynchronise the id); the others never wait. The engine's verdict on a command (no such peer, ...) is
-counted (`cmd_failed`), not returned. `src/hal_esp.c` calls `mesh_esp_set_id` after `identity_set_id` succeeded: the only
-link-layer hook; the mesh starts with the NVS id. Counters and the radio read-back are copied out under a spinlock
+plus the loop's own work; the measured worst gap is `loop_gap_ms_max`). Other tasks call `mesh_esp_set_id / _set_state / _send / _broadcast / _set_radio`: all but the first put a
+command into a second static queue and return at once (true = queued, they never wait). The engine's verdict on a command (no such peer, ...) is
+counted (`cmd_failed`), not returned. **The id is not a queued command** (F3c 1): `mesh_esp_set_id` records it in a one-slot mailbox
+(`sw_idslot`, `components/mesh`) under the spinlock and wakes the mesh task, which empties the mailbox at the top of every loop, before the
+statuses and commands. So an id stored while the radio is still coming up (the engine was started with the NVS id read before the bring-up), or
+while the command queue is full, or whenever else, is never lost: the engine ends up with the id that was stored last. (Before F3c the post failed
+while `s_running` was still false and the board stayed silent on the mesh until the next reboot.) `src/hal_esp.c` calls `mesh_esp_set_id` after
+`identity_set_id` succeeded: the only link-layer hook. Counters and the radio read-back are copied out under a spinlock
 (`mesh_esp_snapshot`, `mesh_esp_radio_info`).
 Unicast peers: added when the engine reports a join, removed on leave, and added lazily on first send if the join-time
 add failed. `peer_add_fail` / `peer_full` count a full list (ESP-NOW allows 20, the engine 16 + the broadcast peer = 17).
@@ -506,7 +509,7 @@ or nothing for `mesh_config`; `mesh_esp_tx_power_dbm()` is the driver read-back 
 |---|---|---|
 | `sw_mesh_t` | 2004 B | the engine, 16 peers |
 | rx queue | 16 x 264 B + 84 = 4308 B | one slot = a 250-byte frame + header. Worst case about 60 frames/s (5 drones x (2 Hz announce + 10 Hz state)); the mesh task empties it every 10 ms, so 16 slots are about 250 ms of backlog, enough for a flash-write stall during OTA; a full queue drops and counts |
-| command queue | 8 x 256 B + 84 = 2132 B | commands are rare (set_id, a state at <= 20 Hz) and only the link task posts |
+| command queue | 8 x 256 B + 84 = 2132 B | commands are rare (a state at <= 20 Hz) and only the link task posts; `set_id` has its own 17-byte mailbox |
 | mesh task stack | 5120 B (4096 until F2) + TCB 340 B | the chain `mesh_task` 96 + `sw_mesh_on_radio_rx` 144 + sink ~50 + `esp_now_send`/`add_peer` inside the driver (`-fstack-usage` of our code: under 400 B; the driver's depth is the unknown) leaves a wide margin; since F2 the UART adapter also runs here: `-fstack-usage` of the deepest chain in our code (`on_radio_rx` 144 -> `packet` 96 -> `sw_mj_parse` 96 + at most 8 levels of the nested-value skipper, about 0.4 KB; or `sw_fmt_peers_line` 256) is about 0.95 KB, hence +1 KB. The release image has no stack telemetry; the meshtest image does not run the adapter, so this is a computed margin, not a measurement |
 | items on the callbacks' side | 2 x 264 B static + 264 + 256 in the task | kept off the task stacks |
 | counters, snapshot, radio read-back | ~220 B | |
