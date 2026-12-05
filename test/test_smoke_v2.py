@@ -12,6 +12,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools"))
 import smoke_v2 as smoke  # noqa: E402
 
 
+# Independent copy of the measured read-back in WHOLE dBm (F3b evidence 14_txpower_sweep_A.log, ESP-IDF 5.5.3), request -> effective
+MEASURED_DBM = {2: 0, 3: 0, 4: 3, 5: 3, 6: 5, 7: 7, 8: 7, 9: 7, 10: 9, 11: 9, 12: 11, 13: 12, 14: 13, 15: 15, 16: 15, 17: 16,
+                18: 18, 19: 18, 20: 18}
+
+
 class Clock:
     def __init__(self):
         self.now = 0.0
@@ -195,7 +200,7 @@ class FakeUART:
                 error("bad_arg", "peer_timeout_ms")
             else:
                 power = proposed["tx_power_dbm"]
-                proposed["tx_power_dbm"] = {8: 7, 16: 15}.get(power, power)
+                proposed["tx_power_dbm"] = MEASURED_DBM[power]
                 self.cfg = proposed
                 self.emit(dict(evt="mesh_config", rid=rid, **self.cfg))
         elif cmd == "status":
@@ -445,6 +450,24 @@ class CorrelationTests(unittest.TestCase):
             rids = [json.loads(raw)["rid"] for raw in uart.writes]
             self.assertEqual(len(set(rids)), len(rids))
             self.assertGreater(len(rids), 1)
+
+
+class TxPowerTable(unittest.TestCase):
+    def test_the_measured_table_covers_the_contract_range_and_matches_the_sweep(self):
+        lo, hi = smoke.RANGES["tx_power_dbm"]
+        self.assertEqual(sorted(smoke.TX_POWER_READBACK_QDBM), list(range(lo, hi + 1)))
+        for request in range(lo, hi + 1):
+            self.assertEqual(smoke.tx_power_readback_dbm(request), MEASURED_DBM[request], request)
+
+    def test_a_driver_that_quantises_otherwise_fails_the_tool(self):
+        runner, uart, output = suite()
+        original = dict(MEASURED_DBM)
+        MEASURED_DBM[20] = 19                        # a driver that kept 19 dBm: not what was measured on IDF 5.5.3
+        try:
+            self.assertNotEqual(runner.run(), 0)
+        finally:
+            MEASURED_DBM.update(original)
+        self.assertTrue(any(text.startswith("FAIL effective tx_power_dbm") for text in output))
 
 
 class SuiteTests(unittest.TestCase):

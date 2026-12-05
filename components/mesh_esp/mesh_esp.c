@@ -69,7 +69,8 @@ static mesh_esp_snapshot_t s_snap;
 
 /* The single place where the engine's unit meets the driver's. sw_mesh_cfg_t.tx_power_dbm is in dBm (contract 8.1);
  * esp_wifi_set_max_tx_power takes 0.25 dBm units, so x4 (2..20 dBm -> 8..80, inside the driver's 8..84).
- * The driver quantises the value (8..19 -> 8, 20..27 -> 20, 28..33 -> 28, ...): read it back, do not assume. */
+ * The driver quantises the value, and not like the IDF header table (measured, IDF 5.5.3: 8..12 -> 2, 16..20 -> 14, 24 -> 22,
+ * 28..36 -> 28, ..., 72..84 -> 72 quarter dBm; README "ESP32 glue"): read it back, do not assume. */
 static int8_t tx_power_units(const sw_mesh_cfg_t *c)
 {
     return (int8_t)(c->tx_power_dbm * 4);

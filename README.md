@@ -166,7 +166,7 @@ Every tunable is in `sw_mesh_cfg_t`; the defaults and the valid ranges are macro
 | Field | Default (range) | Why |
 |---|---|---|
 | `channel` | 1 (1..13) | Spec Appendix A: a fixed channel at a band edge (1 or 13). ELRS hops over the whole band, so no channel avoids it; the edge keeps ESP-NOW off the middle. F3 measures 1 against 13 |
-| `tx_power_dbm` | 8 (2..20 dBm) | Reduced power for RF coexistence; the hardware driver quantises it (configured 8 dBm reads back as 7 dBm) |
+| `tx_power_dbm` | 8 (2..20 dBm) | Reduced power for RF coexistence; the hardware driver quantises it (8 dBm reads back as 7; 2 and 3 read 0, 19 and 20 read 18: see "ESP32 glue", ESP-IDF 5.5.3) |
 | `swarm_id` | `0x5357` ("SW") | Another swarm's frames are dropped |
 | `announce_ms` | 1000 (200..5000) | Contract §8.1; discovery within two announce periods |
 | `peer_timeout_ms` | 3000 (1000..10000, also `>= 2 x announce_ms`) | A peer becomes lost after MORE than this duration of silence; inconsistent settings are rejected atomically |
@@ -413,7 +413,7 @@ accepts proto 2 with `["ota"]`.
 * **`set_state`** has no reply; the engine broadcasts it at `state_hz` and stops when it is older than `state_max_age_ms`
   (`status.state_stale` counts the skipped broadcasts).
 * **`mesh_config`** is applied live and not stored. The reply carries the effective values; `tx_power_dbm` is the **driver
-  read-back** in whole dBm (the driver quantises: 8 requested reads back as 7), the same in `status`. A radio that refuses leaves
+  read-back** in whole dBm (the driver quantises: 8 requested reads back as 7; 2 and 3 as 0, 19 and 20 as 18 on ESP-IDF 5.5.3), the same in `status`. A radio that refuses leaves
   everything unchanged (`bad_arg` `channel` / `tx_power_dbm`). `peer_timeout_ms < 2 x announce_ms` (also from one field alone against
   the running other one): `bad_arg` `peer_timeout_ms`, nothing changed.
 * An **id change** of a known board produces `peer` `lost` for the old id and `peer` `joined` for the new one (an old id that is
@@ -471,10 +471,14 @@ fails if it does not allow `cfg.channel`) -> `esp_wifi_set_channel(cfg.channel)`
 `esp_now_init` -> callbacks -> the broadcast peer `FF:FF:FF:FF:FF:FF`. Channel, TX power, country and the allowed channel
 range are read back (`mesh_esp_radio_info`). A failure at any step tears Wi-Fi down again and the v1 firmware keeps
 running without a mesh (`mesh_esp_*` then return false); nothing aborts.
-`tx_power_qdbm` is passed through `tx_power_units()`, the single conversion point (identity today: the field already is in
-the driver's 0.25 dBm units; F1b moves it to dBm and only that function changes). The driver **quantises** the value
-(`{8..19}->8, {20..27}->20, {28..33}->28, {34..43}->34, {44..51}->44, {52..55}->52, {56..59}->56, {60..65}->60, {66..71}->66,
-{72..79}->72, {80..84}->80`), so the default 32 is read back as 28 (7 dBm), not 32 (8 dBm).
+`tx_power_dbm` is passed through `tx_power_units()`, the single conversion point (x4: whole dBm in the config, the driver takes 0.25 dBm
+units). The driver **quantises** the value, and **not** like the table in the IDF header. Measured on hardware (ESP32-D0WD-V3, **ESP-IDF 5.5.3**,
+platform `espressif32@6.13.0`, F3b 2026-12-05; request x 4 -> `esp_wifi_get_max_tx_power()` read-back, both in 0.25 dBm):
+`{8..12}->2, {16..20}->14, {24}->22, {28..36}->28, {40..44}->38, {48}->46, {52}->50, {56}->54, {60..64}->60, {68}->66, {72..84}->72`.
+In whole dBm, as `mesh_config` and `status` report it (read-back / 4): requests 2 and 3 read back **0**, 4 and 5 -> 3, 6 -> 5, 7..9 -> 7, 10 and 11 -> 9,
+12 -> 11, 13 -> 12, 14 -> 13, 15 and 16 -> 15, 17 -> 16, 18..20 -> **18**; the default 8 dBm reads back 7. The firmware does not change the accepted
+range (2..20); the effective value is the one reported. `tools/smoke_v2.py` (`TX_POWER_READBACK_QDBM`) and hostsim use this table and
+fail/differ on any other value: a new IDF version may quantise differently, so measure again (`tools/meshtest.py --only power`) before changing it.
 
 **Threading.** The ESP-NOW receive and send-status callbacks (Wi-Fi task) only copy into static queues and return. Received frames
 have one (16 slots; a full queue drops and counts `rx_q_drops`). **Send statuses have their own queue** (F2b 1b,

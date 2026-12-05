@@ -37,6 +37,20 @@ DEFAULTS = dict(channel=1, tx_power_dbm=8, state_hz=5,
 RANGES = dict(channel=(1, 13), tx_power_dbm=(2, 20), state_hz=(1, 10),
               state_max_age_ms=(100, 5000), peer_timeout_ms=(1000, 10000),
               announce_ms=(200, 5000))
+# What the radio driver really does with `tx_power_dbm`, MEASURED on ESP32-D0WD-V3 boards with ESP-IDF 5.5.3 (platform espressif32 6.13.0),
+# F3b 2026-12-05 (evidence 76_txpower_sweep_meshtest_raw.log). esp_wifi_set_max_tx_power() takes quarter dBm (request x 4) and quantises
+# it differently from the table in the IDF header. Key: the request in whole dBm; value: esp_wifi_get_max_tx_power() in quarter dBm.
+# `mesh_config` and `status` report the read-back in whole dBm (value // 4), so 2 and 3 read back 0 and 19 and 20 read back 18.
+# A different IDF version may quantise otherwise: this test then fails on purpose, measure again (meshtest.py --only power) and update here.
+TX_POWER_READBACK_QDBM = {2: 2, 3: 2, 4: 14, 5: 14, 6: 22, 7: 28, 8: 28, 9: 28, 10: 38, 11: 38, 12: 46, 13: 50, 14: 54,
+                          15: 60, 16: 60, 17: 66, 18: 72, 19: 72, 20: 72}
+
+
+def tx_power_readback_dbm(requested):
+    """The whole-dBm value the firmware must report for a `tx_power_dbm` request (ESP-IDF 5.5.3, measured)."""
+    return TX_POWER_READBACK_QDBM[requested] // 4
+
+
 RX_FIELDS = ["evt", "from", "to", "mac", "rssi", "seq", "data"]     # contract 8.2
 MESH_EVENTS = {"rx", "sent", "peer_state", "peer", "status", "mesh_config"}
 MAC = re.compile(r"[0-9A-F]{2}(?::[0-9A-F]{2}){5}\Z")
@@ -261,12 +275,8 @@ class Suite:
     def config(self, values):
         result = self.reply(dict(cmd="mesh_config", **values), "mesh_config")
         for key, requested in values.items():
-            # ESP-IDF quantises quarter-dBm requests; hostsim may keep the request.
-            allowed = {requested}
-            if key == "tx_power_dbm":
-                q = requested * 4
-                levels = (8, 20, 28, 34, 44, 52, 56, 60, 66, 72, 80)
-                allowed.add(max(v for v in levels if v <= q) // 4)
+            # The driver quantises the request: the effective value must be the measured one (TX_POWER_READBACK_QDBM), nothing else.
+            allowed = {tx_power_readback_dbm(requested) if key == "tx_power_dbm" else requested}
             self.check(type(result.get(key)) is int and result[key] in allowed,
                        "effective " + key, result.get(key))
         return result

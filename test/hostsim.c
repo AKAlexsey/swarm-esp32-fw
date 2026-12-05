@@ -288,13 +288,13 @@ static void peers_init(void)
     }
 }
 
-/* the ESP32 driver's TX power levels in quarter dBm: a request is rounded down to one of them, 8 dBm reads back as 7 */
+/* what the ESP32 driver does with a TX power request (ESP-IDF 5.5.3, measured on hardware in F3b, evidence 76): the request in dBm
+ * (index) -> the read-back in quarter dBm, reported in whole dBm by `mesh_config` and `status` (/ 4). 2 and 3 read 0, 19 and 20 read 18. */
 static int quantised_dbm(unsigned dbm)
 {
-    static const int lv[] = {8, 20, 28, 34, 44, 52, 56, 60, 66, 72, 80};
-    int q = (int)dbm * 4, best = lv[0];
-    for (unsigned i = 0; i < sizeof lv / sizeof lv[0]; i++) if (lv[i] <= q) best = lv[i];
-    return best / 4;
+    static const int qdbm[] = {2, 2, 2, 2, 14, 14, 22, 28, 28, 28, 38, 38, 46, 50, 54, 60, 60, 66, 72, 72, 72};   /* index = request dBm */
+    if (dbm >= sizeof qdbm / sizeof qdbm[0]) dbm = (unsigned)(sizeof qdbm / sizeof qdbm[0]) - 1;
+    return qdbm[dbm] / 4;
 }
 static bool u_configure(void *c, const sw_mesh_cfg_t *cfg) { (void)c; chan_dut = cfg->channel; power_dbm = quantised_dbm(cfg->tx_power_dbm); return true; }
 static int u_power(void *c) { (void)c; return power_dbm; }
