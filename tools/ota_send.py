@@ -111,16 +111,44 @@ def hello_after(link, timeout):
     return link.wait_evt({"hello"}, timeout)
 
 
+HELLO_WAIT_S = 3.0      # contract 3: `hello` comes at most 3 s after a reset
+INFO_RETRY_S = 0.5
+
+
+def wait_ready(link, timeout=None, retry_s=INFO_RETRY_S):
+    """Return the device's `info` reply once it is up and listening, or None after `timeout` seconds.
+
+    Opening the USB-serial port resets the board (DTR/RTS pulse EN): the first line it sends is `hello`, about 0.56 s later on the
+    radio build, and everything written to it before that is lost (a first `info` at 0.2 s gets no answer). So: send `info` (it also
+    answers at once when the board was NOT reset, e.g. a port that was already open or `--reset none` style wiring), and every
+    `retry_s` again; the moment `hello` shows up the board is listening, so ask once more and take that answer. No fixed sleep."""
+    timeout = HELLO_WAIT_S if timeout is None else timeout
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        link.send_line({"cmd": "info"})
+        for m in link.lines(max(0.0, min(retry_s, end - time.monotonic()))):
+            if isinstance(m, tuple):
+                log("<- NOISE %r" % m[1])
+                continue
+            log("<- %s" % json.dumps(m, separators=(",", ":")))
+            if m.get("evt") == "info":
+                return m
+            if m.get("evt") == "hello":
+                log("hello seen %.2f s after the open: the device is listening" % (time.monotonic() - (end - timeout)))
+                return device_info(link)
+    return None
+
+
 def run(a):
-    image = open(a.image, "rb").read()
+    with open(a.image, "rb") as f:
+        image = f.read()
     sha = hashlib.sha256(image).hexdigest()
     log("image %s: %d bytes sha256 %s" % (a.image, len(image), sha))
     link = Link(a.port)
-    link.drain()
 
-    before = device_info(link)
+    before = wait_ready(link)
     if not before:
-        log("FAIL: no info reply at 115200")
+        log("FAIL: no hello and no info reply at 115200 within %.0f s of the open" % HELLO_WAIT_S)
         return 1
     send_sha = sha
     if a.fault == "corrupt":

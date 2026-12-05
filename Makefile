@@ -19,11 +19,12 @@ fuzz:            ## mesh fuzzers only, 1e6 iterations each (make fuzz FUZZ_ITER=
 sim-check:       ## tools/smoke.py and tools/ota_send.py against the host simulator (pty)
 	test/sim_check.sh
 
-tools-test:      ## python tests of tools/package.py (meshtest refusal), tools/meshtest.py (fake boards, ~1 min), tools/smoke_v2.py and tools/pair_v2.py (fake UARTs)
+tools-test:      ## python tests of tools/package.py (meshtest refusal), tools/meshtest.py (fake boards, ~1 min), tools/smoke_v2.py, tools/pair_v2.py and tools/ota_send.py's wait for a booting board (fake UARTs)
 	$(PY) test/test_package.py
 	$(PY) test/test_meshtest.py
 	$(PY) test/test_smoke_v2.py
 	$(PY) test/test_pair_v2.py
+	$(PY) test/test_ota_send.py
 
 package: build   ## dist/{firmware.bin,firmware-merged.bin,VERSION,SHA256SUMS}; refuses stale or dirty builds
 	$(PY) tools/package.py

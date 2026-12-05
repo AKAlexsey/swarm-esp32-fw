@@ -590,6 +590,13 @@ lines low). Consequences: every tool run starts with a fresh boot (`uptime_ms` a
 `ota_confirm` (or `reboot`, or an EN pulse) boots the old image again (measured, see below). Keep one process
 connected from `ota_ok` to `ota_confirmed`, as `ota_send.py` does. On the Pi the reset is GPIO23, not the port open.
 
+**`ota_send.py` right after the open (F3c 2):** the radio build says `hello` about 0.56 s after the reset, and anything written before
+that is lost. So the tool does not send one `info` and give up: it sends `info` at once (a board that was not reset answers it), repeats it
+every 0.5 s, and as soon as `hello` shows up (contract: at most 3 s after a reset) asks once more and starts. It fails only if neither
+`hello` nor an `info` reply comes within 3 s. No `sleep` shim is needed any more. Tested by `test/test_ota_send.py` (fake UART with a
+delayed `hello`, in `make tools-test`) and by `test/sim_check.sh` (hostsim `--hello-delay-ms 700`, which drops every byte written before
+`hello`, as the board does).
+
 `smoke.py` resets the board through RTS/DTR (RTS=EN, DTR=GPIO0 kept high) the way the DOIT USB-serial circuit expects;
 `--reset none` skips that (simulator, or a board that must not be reset). Only genuine ROM boot lines within 1 s after
 a reset it caused count as banner, anything else on UART0 that is not a JSON object fails the run.

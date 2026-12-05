@@ -5,6 +5,8 @@
  *   build/hostsim [--deadline-ms N] [--rom-banner] [--stray TEXT] [--ctl FIFO] [--no-peers] [--id NAME] [--release-slave]
  *                                       prints "PTY /dev/pts/N" on stdout, then serves until killed
  *   --rom-banner   print the ROM boot lines before `hello` on every reboot (not on the first boot: no client yet)
+ *   --hello-delay-ms N  every boot (the first one too) sends `hello` N ms after it starts and ignores every byte written before that,
+ *                  like the real board behind a USB-serial chip that resets it on open (hello about 560 ms after the reset)
  *   --stray TEXT   print TEXT + newline every 250 ms from 0.5 s after start (an injected log line: smoke.py must FAIL)
  *   --id NAME      start with this drone id in NVS (default: none, so the mesh is silent until set_id)
  *   --release-slave  do not keep a slave open (esp32ctl refuses a port that another process holds open); output is lost while
@@ -62,6 +64,8 @@ typedef struct {
     bool     rom_banner;
     const char *stray;
     uint32_t stray_next_ms;
+    uint32_t hello_delay_ms;             /* --hello-delay-ms: the boot takes this long; input is lost until `hello` is sent */
+    bool     hello_wait;
 } sim_t;
 
 static sim_t G;
@@ -418,7 +422,11 @@ static void boot(void)
         sw_mesh_init(&DUT, &cfg, &DUT_HAL, NULL, &sw_mesh_uart_sink, &MU);
         if (G.id[0]) sw_mesh_set_id(&DUT, G.id);
     }
-    sw_session_send_hello(&S);
+    if (G.hello_delay_ms) {
+        G.hello_wait = true;                             /* the main loop sends `hello` when the boot time is over */
+    } else {
+        sw_session_send_hello(&S);
+    }
     fprintf(stderr, "[sim] boot #%d slot ota_%d pending=%d reset=%s\n", G.boots, G.running, G.pending, G.reset);
 }
 
@@ -446,6 +454,7 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--deadline-ms") == 0 && i + 1 < argc) G.deadline_ms = (uint32_t)atoi(argv[i + 1]);
         if (strcmp(argv[i], "--rom-banner") == 0) G.rom_banner = true;
         if (strcmp(argv[i], "--stray") == 0 && i + 1 < argc) G.stray = argv[i + 1];
+        if (strcmp(argv[i], "--hello-delay-ms") == 0 && i + 1 < argc) G.hello_delay_ms = (uint32_t)atoi(argv[i + 1]);
         if (strcmp(argv[i], "--no-peers") == 0) peers_enabled = false;
         if (strcmp(argv[i], "--no-mesh") == 0) mesh_up = false;
         if (strcmp(argv[i], "--release-slave") == 0) release_slave = true;
@@ -484,7 +493,11 @@ int main(int argc, char **argv)
         if ((p.revents & POLLHUP) && !(p.revents & POLLIN)) usleep(5000);    /* no client has the port open (--release-slave) */
         if (p.revents & POLLIN) {
             ssize_t n = read(G.master, buf, sizeof buf);
-            if (n > 0) sw_session_feed(&S, buf, (size_t)n);
+            if (n > 0 && !G.hello_wait) sw_session_feed(&S, buf, (size_t)n);      /* still booting: the bytes are lost */
+        }
+        if (G.hello_wait && now_ms(NULL) >= G.hello_delay_ms) {
+            G.hello_wait = false;
+            sw_session_send_hello(&S);
         }
         sw_session_tick(&S);
         ctl_poll();

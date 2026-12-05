@@ -38,6 +38,9 @@ run "smoke banner classifier (unit tests)" $PY test/test_smoke_banner.py
 for f in none dup skip bad-crc; do
     start_sim 30000 --id DRONE_1; run "ota_send --fault $f @460800 chunk 1024" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --baud 460800 --chunk 1024 --fault $f
 done
+# a freshly opened USB port resets the board: `hello` comes late and a first `info` is lost (F3c 2). The tool must wait for it.
+start_sim 30000 --id DRONE_1 --hello-delay-ms 700; run "ota_send right after the open, hello 700 ms later (the first info is lost)" \
+    $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --baud 460800 --chunk 1024
 start_sim 30000 --id DRONE_1; run "ota_send good @921600 chunk 4096" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --baud 921600 --chunk 4096
 start_sim 30000 --id DRONE_1; run "ota_send good @115200 chunk 256 (no baud switch)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --baud 115200 --chunk 256
 start_sim 30000 --id DRONE_1; run "ota_send --fault corrupt (sha256 reject, old fw keeps running)" $PY tools/ota_send.py --port "$PORT" --image "$TMP/image.bin" --fault corrupt
