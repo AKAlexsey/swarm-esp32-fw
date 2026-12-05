@@ -199,11 +199,17 @@ one frame per due item and re-anchors the schedule, with no catch-up burst):
   resolve a FIFO per destination. Each destination allows only **one in-flight frame**; further API calls return
   `E_QUEUE_FULL` without transmitting. Internal ANNOUNCE/STATE collisions retry at the next tick, preserving their
   cadence (10 ms ticks recommended). API messages alone emit `on_sent`: unicast success means MAC ACK; broadcast success
-  means transmitted. A failed status is reported at once; no status within `SW_CFG_SENT_TIMEOUT_MS` = 80 ms produces `tx_fail` at the next tick
+  means transmitted. A failed status is reported at once; no status within `SW_CFG_SENT_TIMEOUT_MS` = 39 ms produces `tx_fail` at the next tick
   (see "The `sent` budget" below);
-* **missing callback recovery is fail closed:** all outstanding frames to an ambiguous destination fail once, and their
-  markers remain until all callbacks arrive. New traffic to that destination returns `E_QUEUE_FULL`; other destinations
-  continue. A permanently missing callback needs an engine/radio reset. Markers never expire into a newer message's ACK;
+* **missing callback recovery is fail closed, and bounded (F2b 1b):** all outstanding frames to an ambiguous destination fail once,
+  and their markers remain. New traffic to that destination returns `E_QUEUE_FULL` meanwhile; other destinations continue. A marker
+  whose status is still missing `SW_CFG_STATUS_LOST_MS` = 1000 ms after its frame went to the radio is **removed** and counted
+  (`tx_status_lost`), so one lost radio callback no longer silences a destination until a reboot (for the broadcast destination that
+  was the whole node: no announce, no state, lost to every peer). Safe because the engine sent nothing to that destination while
+  it was blocked, so no later status can belong to another frame; a status that turns up after the removal finds no marker and is
+  only counted (`tx_status_nomatch`). 1000 ms: far above the radio's own timing (ESP-NOW reports within a few ms, the longest
+  retry cycle is a few tens of ms) and short enough that a node that lost one status is out of the air for about one announce
+  period, below the default `peer_timeout_ms` (3000). Markers never expire into a newer message's ACK;
 * every dropped frame is counted by cause: own, bad length, swarm, version, type, payload, table full, duplicate, late.
 
 **Time base** (`sw_timebase`, nothing schedules with it yet): mesh time = local ms + offset. The reference is the live
@@ -274,7 +280,7 @@ engine's sink. `range` is not sent.
                   ^  (v1 commands are answered here,                                              v
                   |   a mesh command during an OTA is answered `busy` here)        MESH TASK: sw_mesh_uart_cycle():
  UART0 <- ONE writer: link task polls the adapter  <--- reply queue (12 lines, 514 B) <-----------+  commands, sw_mesh_tick,
-          (replies first, then events, <= 2 per loop)  <--- event queue (32 lines, 320 B) <--------+  5 s status; the engine's sink
+          (replies first, then events, 1 per loop)  <--- event queue (32 lines, 320 B) <--------+  5 s status; the engine's sink
                                                                                                       and sw_mesh_uart_radio_rx
 ```
 `components/link/sw_mesh_uart.c` has all the logic and no ESP-IDF call, so `make test` runs the whole chain on a real engine.
@@ -285,12 +291,12 @@ The link task is the **only** writer of UART0 and never writes mesh lines during
 
 | Item | Size |
 |---|---|
-| event queue (`rx`, `peer_state`, `peer`, `status`, `dup_id`) | 32 slots x 324 B = 10 368 B; the slot holds the longest event line (288 B) |
+| event queue (`rx`, `peer_state`, `peer`, `status`, `dup_id`) | 32 slots x 324 B = 10 368 B; the slot holds the longest event line (301 B, `rx`) |
 | reply queue (`sent`, `mesh_config`, `peers`, `status` reply, mesh `error` replies) | 12 slots x 514 B = 6 168 B |
 | command ring (link task -> mesh task) | 8 x 224 B = 1 792 B |
 | the whole adapter (`s_mu`, incl. scratch and the second JSON parser) | 21 144 B of RAM (release image RAM 57 788 -> 79 548 B) |
 
-At 115200 baud the UART carries 11 520 B/s: 40 lines/s of the longest event (288 B), 44 lines/s of the contract's typical 260 B.
+At 115200 baud the UART carries 11 520 B/s: 38 lines/s of the longest event (301 B), 44 lines/s of the contract's typical 260 B.
 The contract budget is 4 peers x 5 Hz of `peer_state` (about 45 % of the link) plus messages, `status` and replies below 70 %,
 that is at most 31 lines/s, so the queue sits near empty; it holds 0.8 s of the full line rate.
 * **`peer_state` is the only droppable line.** Above 75 % (24 of 32 slots) the **oldest** `peer_state` line is dropped for each new one
@@ -304,19 +310,54 @@ that is at most 31 lines/s, so the queue sits near empty; it holds 0.8 s of the 
   drops; it only knows the UART is overloaded). The engine tick waits while its `peer lost` lines would not fit. Nothing already
   accepted is lost. Commands wait in the ring (8 deep); a ninth is answered `busy`.
 * Direct replies keep their v1 timing: v1 replies are written by the session as soon as the command is parsed, mesh replies come
-  before events, and the link task writes at most two lines (25 ms each at the longest) between two reads of the UART.
+  before events, and the link task writes at most one mesh line (28 ms at the longest) between two reads of the UART.
 
-### The `sent` budget (contract 6: `sent` <= 100 ms after `send`)
+### The `sent` budget (contract 6: `sent` <= 100 ms after `send`, at the wire)
 
-All three numbers are in `components/mesh/include/sw_mesh_cfg.h`: `SW_CFG_TICK_MS` = 10 (the mesh task's tick period, which
-`MESH_ESP_LOOP_MS` is defined from), `SW_CFG_SENT_BOUND_MS` = 100 and `SW_CFG_SENT_TIMEOUT_MS` = bound - 2 x tick = **80**. A status
-that arrives is reported at once. When it never arrives (a lost ACK): the command waits for the next task cycle (<= 1 tick) that
-runs it, the engine's deadline runs from that cycle (80), and the first tick at or after the deadline reports it (ticks are at most
-10 ms apart on a 1 ms clock: a tick 1 ms short of the deadline is followed by one at most 10 ms later, so 9 ms past it). Worst case from the line reaching the adapter to the `sent` line being
-queued: 10 + 80 + 9 = **99 ms** (before F2a: 100-ms deadline, 119 ms worst; 110 ms when the wait for the command is not counted).
-`test_uart_v2.c` `adapter_sent_latency` proves it in simulated time: every arrival phase against an exact 10 ms cycle (90 ms worst),
-the adversarial cadence (exactly 99 ms), and 400 random arrivals and cycle gaps (never above 100, never below 80). The bound is the
-adapter-to-reply-queue part; the link task then writes the line (at most one 20 ms read wait plus 7 ms of UART time at 115200).
+Contract 6 is measured at the Pi: from the last byte of the `send` line reaching the ESP32 to the last byte of the `sent` line leaving it
+(for a unicast, `sent` follows the MAC ACK or its failure). F2a bounded only the part up to "queued"; F2b item 5 closes the rest. All the
+numbers are in `components/mesh/include/sw_mesh_cfg.h`; the worst case, term by term, for a lost ACK (the radio never reports):
+
+| Term | Worst case | Why |
+|---|---|---|
+| intake | 31 ms = 28 + 2 + 1 | the link task is writing a 320-byte line (`SW_CFG_WIRE_MS(320)` = 28 ms at 115200) when the last byte arrives; it then reads, and ESP-IDF's `uart_read_bytes()` **returns one read slice after the last byte it got** (it waits for more), then one loop pass |
+| command | 10 ms | waits for the next cycle of the mesh task (`SW_CFG_TICK_MS`) |
+| deadline | **39 ms** `SW_CFG_SENT_TIMEOUT_MS` | the engine's own deadline: no radio status after this long is `tx_fail` |
+| tick | 10 ms (9 on a 1 ms clock) | the first tick at or after the deadline |
+| wake | 3 ms = 2 + 1 | `sent` is queued; the link task is in a read slice (`SW_CFG_LINK_READ_MS` = 2) |
+| write | 7 ms = `SW_CFG_WIRE_MS(77)` | the `sent` line itself, 77 bytes at most (limit `SW_CFG_SENT_LINE_MAX` = 80) |
+
+Sum of the worst terms: 31 + 10 + 39 + 10 + 3 + 7 = **100 ms**; the part up to "queued" is `SW_CFG_SENT_QUEUE_BOUND_MS` = 59 (10 + 39 + 10).
+A status that arrives is reported at once: with a MAC ACK 3 ms after the frame the whole `sent` is at the wire within about 50 ms in the model, link busy.
+Before F2b: deadline 80 ms, 99 ms to "queued", and about 127 ms at the wire (the 20 ms read wait, 7 ms of writing, and a busy link on top).
+
+**What had to change to make the sum true (src/main.c, `sw_mesh_uart.c`):**
+* The link task's read slice is `SW_CFG_LINK_READ_MS` = 2 ms while the mesh runs (20 ms before; still 20 ms during an OTA and without a
+  radio). It is the wake-up of the link task: a reply queued by the mesh task is written at the end of the slice, and a `send` arriving is
+  fed at the end of its slice. A task notification cannot interrupt `uart_read_bytes()`, and an abort of the driver's wait would be
+  untestable without hardware, so the slice is short instead. Cost: 500 passes/s of cheap work.
+* The link loop writes **one** mesh line per pass (two before): a command that arrives meanwhile waits for at most one line.
+* **While a `send` is on its way** (in the command ring, or sent and not yet answered by `sent`), `sw_mesh_uart_poll()` hands out replies only
+  and holds the events back. The link task is then idle when `sent` is queued, so the line that was being written when the reply
+  appeared (up to 28 ms) cannot add to the sum. The hold ends by itself when `sent` is queued (at most the deadline plus two ticks), and does
+  not apply once the event queue is 75 % full (the UART is overloaded and `uart_drops` are counted: events must keep moving). Held
+  events are not lost: they are written after `sent`.
+
+**Not covered, by design** (the same list is in `sw_mesh_cfg.h`): a reply of another command queued ahead of `sent` (replies are FIFO: a Pi that
+pipelines `peers` and `send` pays for the `peers` lines first, up to 4 x 39 ms), a v1 reply the session writes directly, the overloaded UART
+above, and the scheduling of the link task itself (a task of higher priority running for longer than a read slice; F3b measures `loop_gap_ms_max`).
+
+**Trade-off the deadline pays:** 39 ms instead of 80. A unicast whose MAC ACK arrives after 39 ms is reported `tx_fail` although it was
+delivered (its late status is counted in `tx_status_nomatch`; a Pi that then resends gives the receiver the message twice). ESP-NOW reports
+within a few ms, and its retry cycle against an absent peer is in the order of tens of ms, so the difference is small, but it is a
+**hardware number F3b must read**: `tx_fail` for a peer that was in fact reachable would show it.
+
+**Proof (`make test`):** `test_uart_v2.c` `adapter_sent_latency` pins the budget (41 ms link share, 59 queue bound, 39 deadline) and proves the
+engine part in simulated time (every arrival phase, the adversarial cadence at exactly 58, 400 random cadences); `sent_at_the_wire` models the
+two tasks around the **real adapter** in simulated milliseconds (38 640 trials: the link idle and busy with event lines of every length, every
+phase of the link task against every phase of the mesh task, exact and short cycles, random cycles) and asserts the bound at the wire:
+worst 95 ms with the link kept busy, none above 100, none before the deadline; `events_held_while_a_send_is_on_its_way` tests the hold. With the hold
+disabled the same model reaches 119 ms with 511 trials over the bound.
 
 ### `caps` and the bring-up order (contract 3, 11)
 
@@ -347,10 +388,21 @@ accepts proto 2 with `["ota"]`.
   embedded in a line; otherwise the frame is dropped and counted (`invalid_air`). The formatters also refuse to embed a `\n`, `\r`
   or NUL. A rogue frame cannot put a second line, or any text, into the Pi's stream (tests: hostile payloads in the unit tests, the
   fuzz and `smoke_v2.py --sim-ctl`).
-* **`peers` over several lines** (architect decision A, a contract gap): a table that does not fit 512 bytes (16 peers of 107 bytes need
-  4 lines) is sent as several `{"evt":"peers","peers":[...]}` lines, every one with the `rid`, every one but the last with
-  `"more":true`; active peers first, then lost ones, each group most recently heard first. A table that fits is exactly the
-  contract's single line, without `more`. All of it is `sw_fmt_peers_begin/_line/_done` in `components/link/sw_fmt.c`.
+* **`peers` in numbered parts** (contract 8.1, 8.1a; the user's decision of 2026-12-04, replacing `"more":true`): every `peers` line is
+  `{"evt":"peers","part":P,"parts":N,"peers":[...][,"rid":R]}` with integer `part` 1..N and `parts` N, **also a table that fits in one
+  line** (`"part":1,"parts":1`) and an empty one (`"peers":[]`), so the Pi has one rule: collect 1..N for the `rid`; a missing,
+  duplicated or out-of-range part means the reply is incomplete and it asks again. A table of 16 peers of 107 bytes needs 4 lines.
+  `sw_fmt_peers_begin()` takes **one snapshot** when the command is handled (the order, and every `last_seen_ms`, read once) and plans the
+  cuts greedily (each line is filled as far as 512 bytes allow), so N is known before the first line is written and every part
+  carries the same `rid`, ages and N; `sw_fmt_peers_line()` only writes what the plan says, and the adapter queues all the parts
+  back-to-back (it reserves room for all of them before it runs the command). Active peers first, then lost ones, each group most recently heard
+  first. `more` is gone. A buffer too small for one entry is refused by `begin` (no line, counted `fmt_failed`), never a cut line.
+  `tools/smoke_v2.py` reassembles the parts (`assemble_peers`) and fails on a missing, duplicated, out-of-range, unnumbered or `more` reply
+  and on a `parts` that changes inside a reply (tool tests: every one of those faults against a fake UART).
+* **`rx.to`** (contract 8.2; the user's decision of 2026-12-04): `rx` is `{"evt":"rx","from":..,"to":..,"mac":..,"rssi":..,"seq":..,"data":{..}}`.
+  `"to":"*"` for a broadcast, our own id for a message sent to this drone alone (same meaning as `send.to`); the adapter takes it from
+  the air frame's UNICAST flag, which the engine already passes to the sink. `peer_state` has no `to`. The longest `rx` grew from 277 to 301
+  bytes (the event slot is 320).
 * **OTA pause** (contract 8.2a): from `ota_begin` (before `ota_ready` is written) until `ota_error` / `ota_aborted` / the 10 s timeout the
   adapter is paused: no tick (no announce, no state, nothing sent), received frames are dropped and counted (`paused_rx`),
   queued `peer_state` lines are dropped (counted), nothing is offered to the UART writer and every mesh command gets
@@ -371,14 +423,14 @@ accepts proto 2 with `["ota"]`.
 
 | Line | Worst case | Bytes |
 |---|---|---|
-| `rx` | 16-char id, FF:... MAC, rssi -128, seq 65535, 180 bytes of data | 277 |
+| `rx` | 16-char `from` and `to` (own id), FF:... MAC, rssi -128, seq 65535, 180 bytes of data (a broadcast, `to` `*`: 286) | 301 |
 | `peer_state` | the same with `age_ms` 65535 | 288 |
 | `peer` joined / lost | 16-char id | 84 / 82 |
 | `error` `dup_id` | 16-char id | 84 |
 | `status` (event / reply with rid) | every counter 4294967295, offset -2^31, 16 peers | 216 / 233 |
 | `sent` | seq 65535, `queue_full`, rid 2^31-1 | 77 |
 | `mesh_config` | channel 13, 20 dBm, 10000 / 5000 ms, rid 2^31-1 | 151 |
-| `peers` | 16 entries, ids of 16 characters, ages of 10 digits: 4 lines of at most | 447 |
+| `peers` (numbered parts) | 16 entries, ids of 16 characters, ages of 10 digits, rid 2^31-1: 4 parts, the longest | 454 |
 | `error` with a 64-byte `cmd` echo that needs `\u00xx` escapes | v1, unchanged | 475 |
 | `error` `busy`, `hello`, `info` (longest fields) | | 69 / 289 / 302 |
 
@@ -387,10 +439,10 @@ A formatter that does not fit returns -1 and is counted (`fmt_failed`): the fuzz
 ### Tests
 
 `test/test_uart_v2.c` (in `make test`): command parsing and every `bad_arg` field name, every writer's exact output, the adapter on a
-real engine behind a fake radio (join/lost/rx/state, `sent` with ACK, lost ACK, the 80 ms timeout and its 100 ms bound, `no_peer`, `too_big`,
+real engine behind a fake radio (join/lost/rx/state, `sent` with ACK, lost ACK, the 39 ms timeout and its 59 ms bound to the queue, `sent` at the wire at 100 ms, `no_peer`, `too_big`,
 `queue_full`; `mesh_config` incl. the radio hook, refusal and cross-check; `status` every 5 s; empty id; `dup_id`; id change;
 hostile air payloads), the queue policy (a stuck reader), the OTA pause through the session (begin, 15 s of traffic, abort,
-timeout), `peers` with 0, 1, 5, 16 peers and mixes, the worst-case sizes, and a fuzz (`make fuzz`: random v2 commands and v1
+timeout), `peers` with 0, 1, 5, 16 peers (every size 0..16 with 16-character ids, both rid extremes: 1 / 1 / 2 / 4 parts, numbered 1..N without a gap, every entry once, every line at most 512 bytes) and mixes, the worst-case sizes, and a fuzz (`make fuzz`: random v2 commands and v1
 lines, random and mutated air frames incl. hostile payloads, OTA pauses, a reader that stalls; every line the Pi could see is checked:
 one object, at most 512 bytes, no injected event; reliable-line loss and formatter failures must stay 0).
 `make sim-check` also runs `tools/smoke_v2.py` against `test/hostsim.c`: the real session and adapter on a real engine with two
@@ -424,9 +476,14 @@ the driver's 0.25 dBm units; F1b moves it to dBm and only that function changes)
 (`{8..19}->8, {20..27}->20, {28..33}->28, {34..43}->34, {44..51}->44, {52..55}->52, {56..59}->56, {60..65}->60, {66..71}->66,
 {72..79}->72, {80..84}->80`), so the default 32 is read back as 28 (7 dBm), not 32 (8 dBm).
 
-**Threading.** The ESP-NOW receive and send-status callbacks (Wi-Fi task) only copy into one static queue and return;
-a full queue drops and counts (`rx_q_drops`, `txs_q_drops`). One **mesh task** owns `sw_mesh_t`: it drains the queue,
-calls `on_radio_rx` / `on_send_status`, executes commands, runs `sw_mesh_tick` and the optional `on_cycle` hook, and wakes
+**Threading.** The ESP-NOW receive and send-status callbacks (Wi-Fi task) only copy into static queues and return. Received frames
+have one (16 slots; a full queue drops and counts `rx_q_drops`). **Send statuses have their own queue** (F2b 1b,
+`MESH_ESP_TXS_Q_DEPTH` = 2 x `SW_CFG_PENDING_MAX` = 48, `_Static_assert`ed against the engine's 24 pending frames): the engine never has
+more frames outstanding than it has slots, so a status can never be dropped by construction, whatever the receive load
+(before, a burst of received frames could fill the shared queue, the status was dropped and the destination was silenced for ever).
+`txs_q_drops` must stay 0 (it is in the meshtest telemetry), and the engine's reclaim above is the second line of defence.
+The callbacks wake the mesh task with a task notification. One **mesh task** owns `sw_mesh_t`: it drains the status queue first (they free
+destinations and complete `sent`), then the receive queue, calls `on_radio_rx` / `on_send_status`, executes commands, runs `sw_mesh_tick` and the optional `on_cycle` hook, and wakes
 at least every `MESH_ESP_LOOP_MS` = `SW_CFG_TICK_MS` = 10 ms (the wait is the time left of the period, so ticks are at most 10 ms apart
 plus the loop's own work; the measured worst gap is `loop_gap_ms_max`). Other tasks call `mesh_esp_set_id / _set_state / _send / _broadcast / _set_radio`: they put a
 command into a second static queue and return at once (true = queued). `set_id` may wait up to 50 ms for a free slot
@@ -608,7 +665,10 @@ and the full OTA afterwards ends with `RESULT PASS`. Expected mechanism: `otadat
 slots, NVS id, pending-verify and the rollback deadline - and runs the tools against it, so the tools are tested
 against the actual parser/OTA logic. It cannot say anything about flash timing, UART overruns or the bootloader. Since F2 it
 also runs the v2 adapter and engine with two simulated peers (`--no-peers`, `--id`, `--ctl FIFO` and `--release-slave` are its
-options; see the header of `test/hostsim.c`) and writes the mesh lines at the pace of the UART.
+options; see the header of `test/hostsim.c`) and writes the mesh lines at the pace of the UART. The simulated peers do not reboot with the device
+(F2b 1): their frames in flight and their send statuses survive `air_device_reboot()`, only what involved the device is lost; before,
+a reboot threw away a peer's send status and silenced that peer for ever. The control `losestatus SIMn N` loses N send statuses of a peer
+(the engine's reclaim must bring it back), `msg SIMn uni|bcast HEX` makes `rx` with `to` = our id or `*`.
 
 ## Measured on hardware (ESP32-D0WD-V3 rev 3.1, MAC 8C:94:DF:60:CD:A4, 40 MHz crystal, 4 MB flash 5e/4016, 3.3 V)
 
