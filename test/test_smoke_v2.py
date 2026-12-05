@@ -195,7 +195,25 @@ class FakeUART:
             peers = [dict(id="SIM%d" % n, mac="02:00:00:00:00:5%d" % n, rssi=-50, last_seen_ms=1,
                           state=self.peer_state["SIM%d" % n]) for n in (1, 2)] if self.sim_peers else []
             peers.sort(key=lambda p: p["state"] != "active")
-            self.emit(dict(evt="peers", rid=rid, peers=peers))
+            # contract 8.1a: ALWAYS numbered, also one line (part 1 of 1); the faults are the ways a firmware could get it wrong
+            if self.fault == "peers-gap":                   # a lost line: part 2 of 3 never arrives
+                for part in (1, 3):
+                    self.emit(dict(evt="peers", part=part, parts=3, peers=peers if part == 1 else [], rid=rid))
+            elif self.fault == "peers-more":                 # the old shape
+                self.emit(dict(evt="peers", peers=peers, more=False, rid=rid))
+            elif self.fault == "peers-unnumbered":
+                self.emit(dict(evt="peers", peers=peers, rid=rid))
+            elif self.fault == "peers-dup":                  # a duplicated line
+                self.emit(dict(evt="peers", part=1, parts=2, peers=peers, rid=rid))
+                self.emit(dict(evt="peers", part=1, parts=2, peers=[], rid=rid))
+            elif self.fault == "peers-surplus":              # a complete 1 of 1, then the same line again right behind it
+                self.emit(dict(evt="peers", part=1, parts=1, peers=peers, rid=rid))
+                self.emit(dict(evt="peers", part=1, parts=1, peers=peers, rid=rid))
+            elif peers and self.sim_peers and self.fault == "peers-split":     # a good split: one entry per line
+                for part, peer in enumerate(peers, 1):
+                    self.emit(dict(evt="peers", part=part, parts=len(peers), peers=[peer], rid=rid))
+            else:
+                self.emit(dict(evt="peers", part=1, parts=1, peers=peers, rid=rid))
         elif cmd in ("send", "set_state"):
             data = obj.get("data")
             if not self.id:
@@ -239,6 +257,55 @@ def suite(fault=None, ota=False, peers=False, ctl=False, no_mesh=False):
                            sim_ctl=uart.ctl if ctl else None, no_mesh=no_mesh)
     runner = smoke.Suite(link, args, output.append)
     return runner, uart, output
+
+
+class PeersPartsTests(unittest.TestCase):
+    """Contract 8.1a: the Pi's one rule for a `peers` reply, and what the tool does with a broken one."""
+    def parts(self, *numbers, total=None, rows=1):
+        total = total if total is not None else len(numbers)
+        return [dict(evt="peers", part=n, parts=total, peers=[dict(id="P%d_%d" % (n, i)) for i in range(rows)]) for n in numbers]
+
+    def test_complete_replies_are_assembled_in_order(self):
+        table, why = smoke.assemble_peers(self.parts(3, 1, 2))          # arrival order does not matter, the numbers do
+        self.assertIsNone(why)
+        self.assertEqual([p["id"] for p in table], ["P1_0", "P2_0", "P3_0"])
+        self.assertEqual(smoke.assemble_peers([dict(evt="peers", part=1, parts=1, peers=[])]), ([], None))   # an empty table: 1 of 1
+
+    def test_every_incomplete_or_malformed_reply_is_rejected(self):
+        bad = {
+            "missing part": self.parts(1, 3, total=3),
+            "all parts missing but the first": self.parts(1, total=4),
+            "duplicated part": self.parts(1, 2, 2, total=2),
+            "part beyond parts": self.parts(1, 4, total=3),
+            "part 0": self.parts(0, 1, total=2),
+            "parts 0": [dict(evt="peers", part=0, parts=0, peers=[])],
+            "parts changes": self.parts(1, total=2) + self.parts(2, total=3),
+            "no numbers (the old shape)": [dict(evt="peers", peers=[])],
+            "more instead of numbers": [dict(evt="peers", peers=[], more=True)],
+            "more next to numbers": [dict(evt="peers", part=1, parts=1, peers=[], more=False)],
+            "boolean part": [dict(evt="peers", part=True, parts=1, peers=[])],
+            "string parts": [dict(evt="peers", part=1, parts="1", peers=[])],
+            "float part": [dict(evt="peers", part=1.0, parts=1, peers=[])],
+            "peers is not an array": [dict(evt="peers", part=1, parts=1, peers={})],
+            "nothing": [],
+        }
+        for what, objs in bad.items():
+            with self.subTest(what):
+                table, why = smoke.assemble_peers(objs)
+                self.assertIsNone(table)
+                self.assertTrue(why)
+
+    def test_the_tool_fails_a_firmware_that_breaks_the_rule(self):
+        for fault in ("peers-gap", "peers-more", "peers-unnumbered", "peers-dup", "peers-surplus"):
+            with self.subTest(fault=fault):
+                runner, uart, output = suite(fault, peers=True)
+                self.assertEqual(runner.run(), 1)
+                self.assertTrue(any(text.startswith("FAIL peers reply is one complete set") for text in output), fault)
+
+    def test_the_tool_accepts_a_split_reply(self):
+        runner, uart, output = suite("peers-split", peers=True, ctl=True)
+        self.assertEqual(runner.run(), 0, "\n".join(text for text in output if text.startswith("FAIL")))
+        self.assertTrue(any(text.startswith("PASS peers reply is one complete set of numbered parts (2 line(s))") for text in output))
 
 
 class FramingTests(unittest.TestCase):

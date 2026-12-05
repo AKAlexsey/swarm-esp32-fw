@@ -411,10 +411,13 @@ static void do_set_state(sw_mesh_uart_t *u, const sw_uart_cmd_t *c)
 
 static void do_peers(sw_mesh_uart_t *u, const sw_uart_cmd_t *c)
 {
-    sw_peers_view_t v;
-    sw_fmt_peers_begin(&v, u->mesh);
+    sw_peers_view_t v;                              /* one snapshot: the parts are written back-to-back (contract 8.1a) */
+    if (!sw_fmt_peers_begin(&v, u->mesh, sizeof u->out, c->rid)) {
+        u->st.fmt_failed++;
+        return;
+    }
     while (!sw_fmt_peers_done(&v)) {
-        int n = sw_fmt_peers_line(u->out, sizeof u->out, u->mesh, &v, c->rid);
+        int n = sw_fmt_peers_line(u->out, sizeof u->out, u->mesh, &v);
         if (n <= 0) {
             u->st.fmt_failed++;
             return;

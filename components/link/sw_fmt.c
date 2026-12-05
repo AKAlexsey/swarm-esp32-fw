@@ -306,12 +306,14 @@ int sw_fmt_dup_id(char *buf, size_t cap, const char *id, const char *mac)
     return jw_end(&w);
 }
 
-/* ---- `peers` reply. Contract 8.1 shows ONE line, but one line holds at most 512 bytes and the table has up to 16 entries
- * (about 107 bytes each with a 16-character id), so a long table is split over several lines (architect decision A,
- * 2026-12-04; the contract owner may still change it, which is why everything about it is in these three functions).
- * Every line is {"evt":"peers","peers":[...]} + "more":true on every line but the last + the rid. Active peers
- * come first, then lost ones, each group most recently heard first. A table that fits in one line produces exactly the
- * contract's line. */
+/* ---- `peers` reply (contract 8.1, 8.1a). One snapshot of the table, written as numbered parts:
+ *     {"evt":"peers","part":P,"parts":N,"peers":[...],"rid":R}      P = 1..N, on EVERY line, also when N = 1
+ * so the Pi can tell a lost line (a gap) from a short table. An empty table is one line, part 1 of 1, "peers":[].
+ * The table has up to 16 entries of at most 107 bytes and a line holds 512 bytes at most, so sw_fmt_peers_begin() takes the snapshot
+ * (the order, and every age: the ages are read ONCE, so the lines of one reply agree) and plans the cuts: how many entries each line
+ * gets, filled greedily, and with that N, which every line has to carry and which therefore must be known before the first
+ * line is written. sw_fmt_peers_line() then only writes what the plan says, so a line can neither overflow nor disagree with N.
+ * Active peers come first, then lost ones, each group most recently heard first. */
 
 static unsigned digits(int64_t v)
 {
@@ -330,13 +332,25 @@ static void jw_bytes(jw_t *w, const char *s, size_t n)
     w->len += n;
 }
 
-void sw_fmt_peers_begin(sw_peers_view_t *v, const sw_mesh_t *mesh)
+/* one table entry, as the line shows it; `age` is the snapshot value. -1 if tmp is too small (cannot happen: at most 107 bytes) */
+static int peer_entry(char *tmp, size_t cap, const sw_peer_t *p, uint32_t age)
+{
+    char mac[18]; sw_fmt_mac(mac, p->mac);
+    jw_t e; jw_init(&e, tmp, cap);
+    jw_raw(&e, "{\"id\":"); jw_str(&e, p->id, 0);
+    jw_key(&e, "mac"); jw_str(&e, mac, 0);
+    jw_knum(&e, "rssi", p->rssi_avg);
+    jw_knum(&e, "last_seen_ms", age);
+    jw_key(&e, "state"); jw_str(&e, p->state == SW_PEER_ACTIVE ? "active" : "lost", 0);
+    jw_ch(&e, '}');
+    return e.ovf ? -1 : (int)e.len;
+}
+
+bool sw_fmt_peers_begin(sw_peers_view_t *v, const sw_mesh_t *mesh, size_t cap, int64_t rid)
 {
     unsigned total = sw_mesh_peer_total(mesh);
-    uint32_t age[SW_PEERS_MAX];
-    v->n = 0;
-    v->next = 0;
-    v->started = false;
+    memset(v, 0, sizeof *v);
+    v->rid = rid;
     for (unsigned i = 0; i < total && i < SW_PEERS_MAX; i++) {
         const sw_peer_t *p = sw_mesh_peer_at(mesh, i);
         if (p == NULL) continue;
@@ -346,59 +360,68 @@ void sw_fmt_peers_begin(sw_peers_view_t *v, const sw_mesh_t *mesh)
         while (at > 0) {
             const sw_peer_t *q = sw_mesh_peer_at(mesh, v->order[at - 1]);
             bool before = (p->state == SW_PEER_ACTIVE && q->state != SW_PEER_ACTIVE) ||
-                          (p->state == q->state && a < age[at - 1]);
+                          (p->state == q->state && a < v->age[at - 1]);
             if (!before) break;
             v->order[at] = v->order[at - 1];
-            age[at] = age[at - 1];
+            v->age[at] = v->age[at - 1];
             at--;
         }
         v->order[at] = (uint8_t)i;
-        age[at] = a;
+        v->age[at] = a;
     }
+    /* what every line carries besides its entries: {"evt":"peers","part":P,"parts":N,"peers":[ ... ]  ,"rid":R}\n. P and N are planned
+     * with two digits each (N <= 16), so the real lines are never longer than the plan. */
+    size_t base = strlen("{\"evt\":\"peers\",\"part\":00,\"parts\":00,\"peers\":[") + 1 + 2 +
+                  (rid >= 0 ? strlen(",\"rid\":") + digits(rid) : 0);
+    size_t used = 0;
+    unsigned in_part = 0, part = 0;
+    for (unsigned i = 0; i < v->n; i++) {
+        char tmp[128];
+        int len = peer_entry(tmp, sizeof tmp, sw_mesh_peer_at(mesh, v->order[i]), v->age[i]);
+        if (len < 0) return false;
+        size_t need = (size_t)len + (in_part != 0 ? 1u : 0u);
+        if (base + used + need > cap) {
+            if (in_part == 0) return false;               /* not even one entry fits: the caller's buffer is too small */
+            part++;                                       /* close this part, start the next one with this entry */
+            v->cut[part] = (uint8_t)i;
+            used = 0;
+            in_part = 0;
+            need = (size_t)len;
+            if (base + need > cap) return false;
+        }
+        used += need;
+        in_part++;
+    }
+    v->parts = (uint8_t)(part + 1);                       /* an empty table is one part with no entries */
+    v->cut[v->parts] = v->n;
+    return true;
 }
 
 bool sw_fmt_peers_done(const sw_peers_view_t *v)
 {
-    return v->started && v->next >= v->n;
+    return v->parts == 0 || v->part >= v->parts;
 }
 
-int sw_fmt_peers_line(char *buf, size_t cap, const sw_mesh_t *mesh, sw_peers_view_t *v, int64_t rid)
+int sw_fmt_peers_line(char *buf, size_t cap, const sw_mesh_t *mesh, sw_peers_view_t *v)
 {
-    /* what always follows the entries: ']' + (',"more":true') + (',"rid":N') + '}' '\n' */
-    size_t tail = 1 + strlen(",\"more\":true") + 2 + (rid >= 0 ? strlen(",\"rid\":") + digits(rid) : 0);
+    if (sw_fmt_peers_done(v)) return -1;
     jw_t w; jw_init(&w, buf, cap);
     jw_start(&w, "peers");
+    jw_knum(&w, "part", v->part + 1);
+    jw_knum(&w, "parts", v->parts);
     jw_key(&w, "peers"); jw_ch(&w, '[');
-    unsigned count = 0;
-    while (v->next < v->n) {
-        const sw_peer_t *p = sw_mesh_peer_at(mesh, v->order[v->next]);
-        char mac[18]; sw_fmt_mac(mac, p->mac);
+    for (unsigned i = v->cut[v->part]; i < v->cut[v->part + 1]; i++) {
         char tmp[128];
-        jw_t e; jw_init(&e, tmp, sizeof tmp);
-        jw_raw(&e, "{\"id\":"); jw_str(&e, p->id, 0);
-        jw_key(&e, "mac"); jw_str(&e, mac, 0);
-        jw_knum(&e, "rssi", p->rssi_avg);
-        jw_knum(&e, "last_seen_ms", sw_mesh_peer_age_ms(mesh, p));
-        jw_key(&e, "state"); jw_str(&e, p->state == SW_PEER_ACTIVE ? "active" : "lost", 0);
-        jw_ch(&e, '}');
-        if (e.ovf) return -1;                              /* cannot happen: an entry is at most 107 bytes */
-        size_t sep = count != 0 ? 1 : 0;
-        if (w.ovf || w.len + sep + e.len + tail > cap) {
-            if (count == 0) return -1;                     /* not even one entry fits: the caller's buffer is too small */
-            break;
-        }
-        if (sep) jw_ch(&w, ',');
-        jw_bytes(&w, tmp, e.len);
-        count++;
-        v->next++;
+        int len = peer_entry(tmp, sizeof tmp, sw_mesh_peer_at(mesh, v->order[i]), v->age[i]);
+        if (len < 0) return -1;
+        if (i != v->cut[v->part]) jw_ch(&w, ',');
+        jw_bytes(&w, tmp, (size_t)len);
     }
     jw_ch(&w, ']');
-    if (v->next < v->n) {
-        jw_key(&w, "more"); jw_raw(&w, "true");
-    }
-    jw_rid(&w, rid);
-    v->started = true;
-    return jw_end(&w);
+    jw_rid(&w, v->rid);
+    int n = jw_end(&w);
+    if (n > 0) v->part++;
+    return n;
 }
 
 int sw_fmt_status(char *buf, size_t cap, const sw_mesh_t *mesh, uint32_t uart_drops,

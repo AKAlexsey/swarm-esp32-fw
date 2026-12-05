@@ -56,15 +56,20 @@ int sw_fmt_mesh_packet(char *buf, size_t cap, bool state, const char *id, const 
                        uint16_t seq_or_age, const uint8_t *data, size_t len);
 int sw_fmt_peer(char *buf, size_t cap, const char *id, const char *mac, bool joined);
 int sw_fmt_dup_id(char *buf, size_t cap, const char *id, const char *mac);
-/* `peers`: one or more lines (see sw_fmt.c). begin, then call _line until _done; every line is at most `cap` (512) bytes.
- * _line returns the length, or -1 if not even one entry fits in cap. */
+/* `peers`: one snapshot, written as 1..N numbered lines {"evt":"peers","part":P,"parts":N,"peers":[...][,"rid":R]} (contract 8.1a), every
+ * line at most `cap` (512) bytes. begin() takes the snapshot and plans the parts (false: not even one entry fits in cap, or the
+ * table is corrupt); then call _line until _done. An empty table is one line, part 1 of 1. Every line is the same reply: the same
+ * rid, the same ages, the same N. A cap smaller than the one given to begin() can make _line return -1. */
 typedef struct {
-    uint8_t order[SW_PEERS_MAX];   /* peer table indexes: active first, then lost, each most recently heard first */
-    uint8_t n, next;
-    bool    started;               /* at least one line was written (an empty table still writes one) */
+    uint8_t  order[SW_PEERS_MAX];  /* peer table indexes: active first, then lost, each most recently heard first */
+    uint32_t age[SW_PEERS_MAX];    /* ms since the last frame, by position in order[]: read once, at begin() */
+    uint8_t  cut[SW_PEERS_MAX + 2];/* part k (0-based) holds the entries cut[k] .. cut[k+1]-1 of order[] */
+    uint8_t  n;                    /* entries */
+    uint8_t  part, parts;          /* parts already written, parts planned (N); 0 planned = begin() failed */
+    int64_t  rid;                  /* < 0: none */
 } sw_peers_view_t;
-void sw_fmt_peers_begin(sw_peers_view_t *v, const sw_mesh_t *mesh);
-int sw_fmt_peers_line(char *buf, size_t cap, const sw_mesh_t *mesh, sw_peers_view_t *v, int64_t rid);
+bool sw_fmt_peers_begin(sw_peers_view_t *v, const sw_mesh_t *mesh, size_t cap, int64_t rid);
+int sw_fmt_peers_line(char *buf, size_t cap, const sw_mesh_t *mesh, sw_peers_view_t *v);
 bool sw_fmt_peers_done(const sw_peers_view_t *v);
 int sw_fmt_status(char *buf, size_t cap, const sw_mesh_t *mesh, uint32_t uart_drops,
                    int power_dbm, uint32_t uptime_ms, int64_t rid);

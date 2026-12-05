@@ -46,6 +46,36 @@ def uint(value):
     return type(value) is int and value >= 0
 
 
+def assemble_peers(objs):
+    """Contract 8.1a: put the numbered parts of ONE `peers` reply together. Returns (peers, None) or (None, why).
+    Every line must carry integer `part` and `parts` (also a single line: 1 of 1), the same `parts` everywhere, no `more`, and the parts
+    1..N must each be there once. A missing, duplicated or out-of-range part makes the whole reply incomplete (the Pi asks again)."""
+    if not objs:
+        return None, "no peers line"
+    seen, total = {}, None
+    for obj in objs:
+        part, parts = obj.get("part"), obj.get("parts")
+        if "more" in obj:
+            return None, '"more" is gone from the protocol'
+        if type(part) is not int or type(parts) is not int:
+            return None, "part/parts missing or not integers: %r/%r" % (part, parts)
+        if parts < 1 or not 1 <= part <= parts:
+            return None, "part %r out of range 1..%r" % (part, parts)
+        if total is None:
+            total = parts
+        elif parts != total:
+            return None, "parts changes inside one reply: %r then %r" % (total, parts)
+        if part in seen:
+            return None, "part %d is duplicated" % part
+        if not isinstance(obj.get("peers"), list):
+            return None, "part %d has no peers array" % part
+        seen[part] = obj["peers"]
+    missing = [n for n in range(1, total + 1) if n not in seen]
+    if missing:
+        return None, "part(s) %s of %d missing" % (missing, total)
+    return [peer for n in range(1, total + 1) for peer in seen[n]], None
+
+
 def strict_object(raw):
     """Python's JSON decoder otherwise accepts NaN/Infinity and lone surrogates."""
     def constant(value):
@@ -249,6 +279,27 @@ class Suite:
             self.log("INFO transient queue_full; retrying with a new rid")
             self.link.collect(0.05)
 
+    def peer_list(self, limit=0.2):
+        """`peers` with all its numbered parts (8.1a): the table, or None if the reply is incomplete. All parts within `limit` of the command."""
+        start, at, rid = self.link.start({"cmd": "peers"})
+
+        def lines():
+            return [m for m in self.link.stream.messages[start:] if m.obj.get("evt") == "peers" and m.obj.get("rid") == rid]
+
+        def complete():
+            got = lines()
+            return bool(got) and type(got[0].obj.get("parts")) is int and len(got) >= got[0].obj["parts"]
+
+        self.link.collect(max(0.6, limit + 0.1), complete)
+        self.link.collect(max(0.0, at + limit + 0.05 - self.link.clock()))   # the whole window: a surplus line (a duplicate) must not escape
+        got = lines()
+        self.check(bool(got), "peers -> peers", [m.obj for m in got][:1])
+        table, why = assemble_peers([m.obj for m in got])
+        self.check(table is not None, "peers reply is one complete set of numbered parts (%d line(s))" % len(got), why)
+        if got:
+            self.check(got[-1].at - at <= limit, "peers reply (every part) within %.0f ms" % (limit * 1000), round(got[-1].at - at, 4))
+        return table
+
     def status(self):
         result = self.reply({"cmd": "status"}, "status")
         for key in ("peers", "tx_ok", "tx_fail", "rx", "uart_drops", "state_stale", "uptime_ms"):
@@ -328,10 +379,10 @@ class Suite:
                    "status matches radio read-back", status)
 
     def data_commands(self):
-        peers = self.reply({"cmd": "peers"}, "peers")
-        self.check(isinstance(peers.get("peers"), list), "peers is an array", peers)
+        peers = self.peer_list()
+        self.check(isinstance(peers, list), "peers is an array", peers)
         if not self.args.sim_peers2:
-            self.check(peers.get("peers") == [], "one-board peer table is empty", peers)
+            self.check(peers == [], "one-board peer table is empty (one line, part 1 of 1)", peers)
         no_peer = self.reply({"cmd": "send", "to": "NO_SUCH_PEER_V2", "data": {}}, "sent", 0.1)
         self.check(no_peer.get("ok") is False and no_peer.get("reason") == "no_peer", "unknown peer -> no_peer", no_peer)
         data180 = {"v": "x" * 172}
@@ -432,7 +483,7 @@ class Suite:
         # The device may have rebooted a moment ago: peers announce once a second, so allow them up to 3 announce periods.
         deadline = self.link.clock() + 3.2
         while True:
-            peers = self.reply({"cmd": "peers"}, "peers").get("peers", [])
+            peers = self.peer_list() or []
             if {p.get("id") for p in peers} >= {"SIM1", "SIM2"} or self.link.clock() >= deadline:
                 break
             self.link.collect(0.3)
@@ -459,7 +510,7 @@ class Suite:
         return next((m.obj for m in self.link.stream.messages[start:] if match(m.obj)), None)
 
     def peer_states(self):
-        peers = self.reply({"cmd": "peers"}, "peers").get("peers", [])
+        peers = self.peer_list() or []
         return {p.get("id"): p.get("state") for p in peers}, peers
 
     def simulated_events(self):

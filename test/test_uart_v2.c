@@ -1070,9 +1070,10 @@ static void peers_case(int active, int lost)
         CHECK(n <= 512);
         CHECK(has_str(G.lines[i], "evt", "peers"));
         CHECK(has_int(G.lines[i], "rid", 2147483647));            /* the rid is in every line */
-        const sw_mj_field_t *more = fld(G.lines[i], "more");
-        if (i < lines - 1) CHECK(more != NULL && more->type == SW_MJ_BOOL && more->b);
-        else CHECK(more == NULL);                                 /* the last line carries no `more` */
+        CHECK(fld(G.lines[i], "more") == NULL);                   /* `more` is gone: every line says where it stands */
+        CHECK(has_int(G.lines[i], "part", i + 1));                /* numbered 1..N without gaps ... */
+        CHECK(has_int(G.lines[i], "parts", lines));               /* ... and every line knows N */
+        CHECK(strstr(G.lines[i], "\"part\":") < strstr(G.lines[i], "\"peers\":["));   /* contract field order: part, parts, peers, rid */
         const sw_mj_field_t *arr = fld(G.lines[i], "peers");
         CHECK(arr != NULL && arr->type == SW_MJ_ARR);
         /* count entries by their "state" members, and check the order: active first, each group newest first */
@@ -1092,7 +1093,10 @@ static void peers_case(int active, int lost)
         }
     }
     CHECK_INT(entries, active + lost);
-    if (active + lost == 0) CHECK_STR(G.lines[0], "{\"evt\":\"peers\",\"peers\":[],\"rid\":2147483647}");
+    if (active + lost == 0) {                                     /* an empty table is ONE numbered line */
+        CHECK_INT(lines, 1);
+        CHECK_STR(G.lines[0], "{\"evt\":\"peers\",\"part\":1,\"parts\":1,\"peers\":[],\"rid\":2147483647}");
+    }
     (void)seen_lost;
     printf("  peers: %2d active + %2d lost -> %d line(s)\n", active, lost, lines);
     G.nlines = 0;
@@ -1112,15 +1116,81 @@ static void peers_lines(void)
     submit("{\"cmd\":\"peers\"}");
     run(10);
     CHECK_INT(G.nlines, 1);
-    CHECK(strncmp(G.lines[0], "{\"evt\":\"peers\",\"peers\":[{\"id\":\"PEER_ABCDEFGHI01\",\"mac\":\"02:00:00:00:00:21\",\"rssi\":-41,"
-                              "\"last_seen_ms\":", 100) == 0);
+    CHECK(strncmp(G.lines[0], "{\"evt\":\"peers\",\"part\":1,\"parts\":1,\"peers\":[{\"id\":\"PEER_ABCDEFGHI01\",\"mac\":\"02:00:00:00:00:21\","
+                              "\"rssi\":-41,\"last_seen_ms\":", 100) == 0);
+    CHECK(strstr(G.lines[0], "\"rid\"") == NULL);               /* no rid asked: none given, the line still ends with ]} */
+    CHECK(strstr(G.lines[0], "}]}") != NULL);
     CHECK(strstr(G.lines[0], "},{\"id\":\"PEER_ABCDEFGHI00\",\"mac\":\"02:00:00:00:00:20\",\"rssi\":-40,\"last_seen_ms\":") != NULL);
     CHECK(strstr(G.lines[0], "more") == NULL);
     /* a too-small buffer is an error, never a cut line */
     sw_peers_view_t v;
-    sw_fmt_peers_begin(&v, &G.m);
+    CHECK(sw_fmt_peers_begin(&v, &G.m, 512, -1));
     char tiny[60];
-    CHECK_INT(sw_fmt_peers_line(tiny, sizeof tiny, &G.m, &v, -1), -1);
+    CHECK_INT(sw_fmt_peers_line(tiny, sizeof tiny, &G.m, &v), -1);
+    CHECK(!sw_fmt_peers_begin(&v, &G.m, 60, -1));                 /* a buffer that cannot hold one entry: refused up front, no line */
+    CHECK(sw_fmt_peers_done(&v));
+    CHECK_INT(sw_fmt_peers_line(tiny, sizeof tiny, &G.m, &v), -1);
+}
+
+/* One snapshot: the ages are read when the command is handled, so a clock that moves between the lines (the writer is slow) cannot change
+ * them, and every line is still the same reply (same N, same rid). Also the reply for every table size from 0 to 16 with the longest
+ * ids, at both ends of the rid range: every line at most 512 bytes, numbered 1..N without a gap, every entry exactly once. */
+static void peers_snapshot_and_sweep(void)
+{
+    make_table(5, 0);
+    sw_peers_view_t v;
+    CHECK(sw_fmt_peers_begin(&v, &G.m, 190, 7));                  /* a small line size: one entry (107) per line plus the head, several parts */
+    CHECK(v.parts >= 3);
+    char b[512], first[512];
+    int n = 0, parts = 0;
+    uint32_t age0 = sw_mesh_peer_age_ms(&G.m, sw_mesh_peer_at(&G.m, v.order[0]));
+    while (!sw_fmt_peers_done(&v)) {
+        G.now += 9999;                                            /* time passes between the lines: the 10-digit ages stay the first ones */
+        n = sw_fmt_peers_line(b, 190, &G.m, &v);
+        CHECK(n > 0 && n <= 190);
+        b[n - 1] = 0;
+        CHECK(has_int(b, "part", ++parts));
+        CHECK(has_int(b, "parts", v.parts));
+        CHECK(has_int(b, "rid", 7));
+        if (parts == 1) { memcpy(first, b, (size_t)n); }
+    }
+    CHECK_INT(parts, v.parts);
+    CHECK(strstr(first, "\"last_seen_ms\":") != NULL && atoll(strstr(first, "\"last_seen_ms\":") + 15) == (long long)age0);
+
+    for (int total = 0; total <= 16; total++) {
+        setup("DRONE_1");
+        for (int i = 0; i < total; i++) {
+            sw_peer_t *p = &G.m.peers.e[i];
+            memset(p, 0, sizeof *p);
+            p->used = true;
+            p->state = i % 3 == 2 ? SW_PEER_LOST : SW_PEER_ACTIVE;
+            memset(p->id, 'A' + i, 16);
+            p->mac[0] = 0xFF; p->mac[5] = (uint8_t)i;
+            p->rssi_avg = -128;
+            p->last_seen_ms = (uint32_t)(i * 1000);
+        }
+        G.m.peers.count = (uint8_t)total;
+        G.now = 4294967295u;                                      /* ten-digit ages */
+        for (int r = 0; r < 2; r++) {
+            int64_t rid = r ? 2147483647 : -1;
+            CHECK(sw_fmt_peers_begin(&v, &G.m, 512, rid));
+            CHECK(v.parts >= 1 && v.parts <= SW_UART_PEERS_LINES);
+            int seen = 0, lines = 0;
+            while (!sw_fmt_peers_done(&v)) {
+                n = sw_fmt_peers_line(b, 512, &G.m, &v);
+                CHECK(n > 0 && n <= 512);
+                b[n - 1] = 0;
+                lines++;
+                CHECK(has_int(b, "part", lines) && has_int(b, "parts", v.parts));
+                CHECK(r ? has_int(b, "rid", rid) : fld(b, "rid") == NULL);
+                for (const char *q = b; (q = strstr(q, "\"state\":\"")) != NULL; q++) seen++;
+            }
+            CHECK_INT(lines, v.parts);
+            CHECK_INT(seen, total);
+            CHECK_INT(sw_fmt_peers_line(b, 512, &G.m, &v), -1);   /* nothing after the last part */
+        }
+        if (total == 0 || total == 1 || total == 5 || total == 16) printf("  peers sweep: %2d peers -> %d part(s)\n", total, v.parts);
+    }
 }
 
 /* ------------------------------------------------------------------ 8. worst-case line sizes */
@@ -1190,14 +1260,18 @@ static void worst_case_sizes(void)
     G.m.peers.active = 8;
     G.now = 4294967295u;                                          /* ages of 4294967295 ms: ten digits */
     sw_peers_view_t v;
-    sw_fmt_peers_begin(&v, &G.m);
+    CHECK(sw_fmt_peers_begin(&v, &G.m, 512, 2147483647));
     int lines = 0, maxn = 0;
     while (!sw_fmt_peers_done(&v)) {
-        int n = sw_fmt_peers_line(b, 512, &G.m, &v, 2147483647);
+        int n = sw_fmt_peers_line(b, 512, &G.m, &v);
         CHECK(n > 0 && n <= 512);
         if (n > maxn) maxn = n;
         lines++;
+        b[n - 1] = 0;
+        CHECK(has_int(b, "part", lines));                         /* the longest table: numbered 1..N, every line says N */
+        CHECK(has_int(b, "parts", v.parts));
     }
+    CHECK_INT(lines, v.parts);
     CHECK(lines <= SW_UART_PEERS_LINES);
     worst("peers (16 entries, 1 line)", maxn, 512);
     printf("  WORST peers table needs %d lines (reserved: %d)\n", lines, SW_UART_PEERS_LINES);
@@ -1436,6 +1510,7 @@ void test_uart_v2(void)
     queue_policy();
     ota_pause();
     peers_lines();
+    peers_snapshot_and_sweep();
     worst_case_sizes();
     test_uart_fuzz();
 }

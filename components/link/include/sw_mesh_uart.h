@@ -11,7 +11,7 @@
  *   single-context. With no lock (host tests, hostsim) everything runs in one thread.
  *
  * Lines (all <= 512 bytes, one JSON object, '\n'-terminated):
- *   replies  `sent`, `mesh_config`, `peers` (1..SW_UART_PEERS_LINES lines), `status` reply, and the `error` replies of the mesh
+ *   replies  `sent`, `mesh_config`, `peers` (1..SW_UART_PEERS_LINES numbered parts), `status` reply, and the `error` replies of the mesh
  *            commands. They go first, as v1 replies do, and are never dropped: a command is only executed when the queue has
  *            room for everything it can produce (a send also reserves its `sent`).
  *   events   `rx`, `peer`, the dup_id `error`, the 5 s `status` (never dropped, see below) and `peer_state` (droppable).
