@@ -59,8 +59,10 @@ class FakeSerial:
 
 
 class FakeBoard:
-    def __init__(self, net, mac, fw="c3e5b1d-meshtest"):
+    def __init__(self, net, mac, fw="c3e5b1d-meshtest", race=False):
         self.net, self.mac, self.fw = net, mac, fw
+        self.race = race               # the F3b race: an id set before the mesh runs reaches NVS (the `id` reply) but not the engine
+        self.mesh_id = ""              # the id the engine announces
         self.ser = FakeSerial(self)
         self.id = ""
         self.up = self.mesh_up = False
@@ -103,6 +105,8 @@ class FakeBoard:
             cmd = c["cmd"]
             if cmd == "set_id":
                 self.id = c["id"]
+                if self.mesh_up or not self.race:
+                    self.mesh_id = self.id
                 self.emit({"evt": "id", "id": self.id})
             elif cmd == "dbg_state":
                 self.hold = c["len"]
@@ -148,7 +152,7 @@ class FakeBoard:
     def rx_announce(self, src):
         p = self.peer(src)
         p["stream"] += 1
-        p["id"] = src.id
+        p["id"] = src.mesh_id
 
     def rx_state(self, src):
         p = self.peer(src)
@@ -211,10 +215,10 @@ class Args:
 
 
 class MeshtestAgainstFakes(unittest.TestCase):
-    def make(self, fw_b="c3e5b1d-meshtest"):
+    def make(self, fw_b="c3e5b1d-meshtest", race=False):
         net = FakeNet()
-        a = FakeBoard(net, "AA:AA:AA:AA:AA:01")
-        b = FakeBoard(net, "AA:AA:AA:AA:AA:02", fw=fw_b)
+        a = FakeBoard(net, "AA:AA:AA:AA:AA:01", race=race)
+        b = FakeBoard(net, "AA:AA:AA:AA:AA:02", fw=fw_b, race=race)
         return a, b, meshtest.MeshTest(meshtest.Board("A", a.ser), meshtest.Board("B", b.ser), Args())
 
     def test_every_phase_passes_on_an_ideal_radio(self):
@@ -231,6 +235,19 @@ class MeshtestAgainstFakes(unittest.TestCase):
         self.assertEqual(t.data["unicast_A_B"]["received"], 10)
         self.assertAlmostEqual(t.data["window_A"]["state_rx_hz"], HZ, delta=1.5)
         self.assertGreater(t.data["leave"]["silent_ms"], TIMEOUT)
+
+    def test_set_id_waits_for_the_mesh_to_run(self):
+        """F3c 4: boards that lose an id set before their mesh runs (the F3b race) must still pass: the tool waits for the first
+        dbg_status, which only a running mesh prints, before it sends set_id."""
+        a, b, t = self.make(race=True)
+        try:
+            code = t.run({"discover", "unicast"})
+        finally:
+            a.stop = b.stop = True
+        self.assertEqual([r for r in t.rows if not r[1]], [])
+        self.assertEqual(code, 0)
+        self.assertTrue(any("mesh up (first dbg_status) before set_id" in r[2] for r in t.rows if r[1]))
+        self.assertEqual((a.mesh_id, b.mesh_id), (meshtest.ID_A, meshtest.ID_B))
 
     def test_refuses_a_release_image(self):
         a, b, t = self.make(fw_b="c3e5b1d")

@@ -221,6 +221,11 @@ class MeshTest:
         if not ok:
             return False                  # never drive a release image
         self.check(ph, self.mac["A"] and self.mac["A"] != self.mac["B"], "MACs: A=%s B=%s" % (self.mac["A"], self.mac["B"]))
+        # set_id only once the mesh runs: the first dbg_status is printed by the mesh task, so it proves the radio is up (F3c 4). An id sent
+        # during the bring-up used to reach NVS but not the engine (fixed in firmware F3c 1); the tool no longer depends on that timing.
+        for name, bd, since in (("A", self.A, 0), ("B", self.B, self.mark_b)):
+            if not self.check(ph, bd.wait_status(lambda o: True, 5.0, since) is not None, "%s: mesh up (first dbg_status) before set_id" % name):
+                return False
         for name, bd, ident in (("A", self.A, ID_A), ("B", self.B, ID_B)):
             bd.send({"cmd": "set_id", "id": ident})
             r = bd.wait(lambda o: o.get("evt") == "id", 2.0)
