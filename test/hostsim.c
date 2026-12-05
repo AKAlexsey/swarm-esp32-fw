@@ -371,6 +371,20 @@ static const sw_hal_t HAL = {
     h_part, h_pending, h_begin, h_write, h_abort, h_commit, h_confirm, h_sstart, h_supd, h_sfin,
 };
 
+/* The device reboots, the simulated peers do not. Whatever was in flight to or from the device is gone, but the send
+ * statuses of the PEERS' frames must still arrive: the engine allows one outstanding frame per destination and waits
+ * for its status, so a status lost here would silence that peer for good (a bug of the fixture, not of the engine). */
+static void air_device_reboot(void)
+{
+    int keep = 0;
+    for (int k = 0; k < nair; k++) {
+        const flight_t *f = &AIR[k];
+        bool device_involved = f->from == 0 || f->to == 0;
+        if (!device_involved) AIR[keep++] = AIR[k];
+    }
+    nair = keep;
+}
+
 static void boot(void)
 {
     G.boot_ns = ns_now();
@@ -391,7 +405,7 @@ static void boot(void)
         sw_mesh_cfg_default(&cfg);
         chan_dut = 1;
         power_dbm = quantised_dbm(cfg.tx_power_dbm);
-        nair = 0;
+        air_device_reboot();
         sw_mesh_uart_init(&MU, &DUT, &U_HAL);
         sw_mesh_init(&DUT, &cfg, &DUT_HAL, NULL, &sw_mesh_uart_sink, &MU);
         if (G.id[0]) sw_mesh_set_id(&DUT, G.id);
