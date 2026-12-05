@@ -269,7 +269,7 @@ int sw_fmt_sent(char *buf, size_t cap, uint16_t seq, bool ok, const char *reason
     return jw_end(&w);
 }
 
-int sw_fmt_mesh_packet(char *buf, size_t cap, bool state, const char *id, const char *mac, int rssi,
+int sw_fmt_mesh_packet(char *buf, size_t cap, bool state, const char *id, const char *to, const char *mac, int rssi,
                        uint16_t seq_or_age, const uint8_t *data, size_t len)
 {
     for (size_t i = 0; i < len; i++) {
@@ -278,6 +278,9 @@ int sw_fmt_mesh_packet(char *buf, size_t cap, bool state, const char *id, const 
     jw_t w; jw_init(&w, buf, cap);
     jw_start(&w, state ? "peer_state" : "rx");
     jw_key(&w, "from"); jw_str(&w, id, 0);
+    if (!state) {                                   /* rx only (contract 8.2): evt, from, to, mac, rssi, seq, data */
+        jw_key(&w, "to"); jw_str(&w, to, 0);
+    }
     jw_key(&w, "mac"); jw_str(&w, mac, 0);
     jw_knum(&w, "rssi", rssi);
     jw_knum(&w, state ? "age_ms" : "seq", seq_or_age);

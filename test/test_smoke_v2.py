@@ -76,7 +76,16 @@ class FakeUART:
             except (ValueError, UnicodeError):
                 return                                    # dropped: never forwarded
             if word[0] == "msg":
-                self.emit(dict(evt="rx", **{"from": word[1]}, mac="02:00:00:00:00:5%s" % word[1][-1], rssi=-55, seq=1, data=data))
+                to = "*" if word[2] == "bcast" else self.id           # contract 8.2: our own id when sent to us alone
+                if self.fault == "rx-wrong-to":
+                    to = "*" if to != "*" else self.id
+                fields = [("evt", "rx"), ("from", word[1]), ("to", to), ("mac", "02:00:00:00:00:5%s" % word[1][-1]), ("rssi", -55),
+                          ("seq", 1), ("data", data)]
+                if self.fault == "rx-no-to":
+                    fields = [f for f in fields if f[0] != "to"]
+                if self.fault == "rx-order":
+                    fields.insert(1, fields.pop(2))                      # to before from
+                self.emit(dict(fields))
         elif word[0] == "id":
             if word[2] == "SIM1" and self.peer_state["SIM1"] == "active":
                 self.emit(dict(evt="error", reason="dup_id", id="SIM1", mac="02:00:00:00:00:52"))
@@ -306,6 +315,23 @@ class PeersPartsTests(unittest.TestCase):
         runner, uart, output = suite("peers-split", peers=True, ctl=True)
         self.assertEqual(runner.run(), 0, "\n".join(text for text in output if text.startswith("FAIL")))
         self.assertTrue(any(text.startswith("PASS peers reply is one complete set of numbered parts (2 line(s))") for text in output))
+
+
+class RxToTests(unittest.TestCase):
+    """Contract 8.2: `rx.to` is "*" for a broadcast and our own id for a unicast, fields in the order evt, from, to, mac, rssi, seq, data."""
+    def test_the_tool_fails_a_firmware_that_gets_rx_to_wrong(self):
+        for fault, what in (("rx-no-to", "a unicast rx says to"), ("rx-wrong-to", "a unicast rx says to"), ("rx-order", "rx fields in the")):
+            with self.subTest(fault=fault):
+                runner, uart, output = suite(fault, peers=True, ctl=True)
+                self.assertEqual(runner.run(), 1)
+                self.assertTrue(any(text.startswith("FAIL " + what) for text in output), fault)
+
+    def test_the_tool_accepts_the_right_rx(self):
+        runner, uart, output = suite(None, peers=True, ctl=True)
+        self.assertEqual(runner.run(), 0, "\n".join(text for text in output if text.startswith("FAIL")))
+        self.assertTrue(any(text.startswith("PASS a unicast rx says to = our own id") for text in output))
+        self.assertTrue(any(text.startswith('PASS a broadcast rx says to = "*"') for text in output))
+        self.assertTrue(any(text.startswith("PASS rx fields in the contract's order (broadcast)") for text in output))
 
 
 class FramingTests(unittest.TestCase):

@@ -37,6 +37,7 @@ DEFAULTS = dict(channel=1, tx_power_dbm=8, state_hz=5,
 RANGES = dict(channel=(1, 13), tx_power_dbm=(2, 20), state_hz=(1, 10),
               state_max_age_ms=(100, 5000), peer_timeout_ms=(1000, 10000),
               announce_ms=(200, 5000))
+RX_FIELDS = ["evt", "from", "to", "mac", "rssi", "seq", "data"]     # contract 8.2
 MESH_EVENTS = {"rx", "sent", "peer_state", "peer", "status", "mesh_config"}
 MAC = re.compile(r"[0-9A-F]{2}(?::[0-9A-F]{2}){5}\Z")
 ID = re.compile(r"[A-Z0-9_]{1,16}\Z")
@@ -233,6 +234,7 @@ class Suite:
         self.link, self.args, self.log = link, args, log
         self.checks = self.failures = 0
         self.original_id = None
+        self.own_id = None
         self.original_config = None
         self.no_mesh = bool(getattr(args, "no_mesh", False))
 
@@ -336,6 +338,7 @@ class Suite:
         if not self.original_id:
             self.reply({"cmd": "set_id", "id": "SMOKE_V2"}, "id", 0.5)
             self.log("INFO empty ID becomes SMOKE_V2; protocol cannot unset it")
+        self.own_id = self.original_id or "SMOKE_V2"
 
     def ident_fields(self, obj):
         self.check(type(obj.get("proto")) is int and obj.get("proto") == 2, "proto == 2", obj.get("proto"))
@@ -566,6 +569,15 @@ class Suite:
         got = self.wait_for(mark, 2, lambda o: o.get("evt") == "rx" and o.get("from") == "SIM2")
         self.check(got is not None and got.get("data") == good and got.get("mac") == "02:00:00:00:00:52",
                    "a valid peer message arrives as rx, data intact", got)
+        # contract 8.2: rx.to is "*" for a broadcast and our own id for a message sent to us alone; the field order is fixed
+        self.check(got is not None and got.get("to") == self.own_id, "a unicast rx says to = our own id (%s)" % self.own_id, got)
+        self.check(got is not None and list(got) == RX_FIELDS, "rx fields in the contract's order", list(got or []))
+        mark_b = len(self.link.stream.messages)
+        self.control("msg SIM1 bcast " + text.encode().hex())
+        bcast = self.wait_for(mark_b, 2, lambda o: o.get("evt") == "rx" and o.get("from") == "SIM1")
+        self.check(bcast is not None and bcast.get("data") == good, "a valid broadcast arrives as rx", bcast)
+        self.check(bcast is not None and bcast.get("to") == "*", 'a broadcast rx says to = "*"', bcast)
+        self.check(bcast is not None and list(bcast) == RX_FIELDS, "rx fields in the contract's order (broadcast)", list(bcast or []))
         self.link.collect(0.5)
         raw = b"".join(m.raw for m in self.link.stream.messages[mark:])
         self.check(b"pwn" not in raw, "no hostile payload reached the line stream")

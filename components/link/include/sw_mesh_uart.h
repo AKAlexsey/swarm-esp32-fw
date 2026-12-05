@@ -33,7 +33,7 @@
 extern "C" {
 #endif
 
-#define SW_UART_EVT_MAX        320    /* slot size of an event line; the worst case (peer_state) is 288 bytes (test) */
+#define SW_UART_EVT_MAX        320    /* slot size of an event line; the worst case is `rx` 301 bytes (with `to` = a 16-character own id), peer_state 288 (test) */
 #define SW_UART_EVT_DEPTH      32
 #define SW_UART_EVT_DROP_AT    24     /* 75 % of SW_UART_EVT_DEPTH */
 #define SW_UART_REPLY_DEPTH    12

@@ -187,9 +187,11 @@ static void fmt_exact_tests(void)
     CHECK_STR(fmt_str(sw_fmt_sent(B, 512, 17, true, NULL, 3)), "{\"evt\":\"sent\",\"seq\":17,\"ok\":true,\"reason\":null,\"rid\":3}\n");
     CHECK_STR(fmt_str(sw_fmt_sent(B, 512, 17, false, "no_peer", -1)), "{\"evt\":\"sent\",\"seq\":17,\"ok\":false,\"reason\":\"no_peer\"}\n");
     const uint8_t d[] = "{\"x\":1}";
-    CHECK_STR(fmt_str(sw_fmt_mesh_packet(B, 512, false, "DRONE_2", "02:00:00:00:00:11", -61, 42, d, 7)),
-              "{\"evt\":\"rx\",\"from\":\"DRONE_2\",\"mac\":\"02:00:00:00:00:11\",\"rssi\":-61,\"seq\":42,\"data\":{\"x\":1}}\n");
-    CHECK_STR(fmt_str(sw_fmt_mesh_packet(B, 512, true, "DRONE_2", "02:00:00:00:00:11", -61, 120, d, 7)),
+    CHECK_STR(fmt_str(sw_fmt_mesh_packet(B, 512, false, "DRONE_2", "*", "02:00:00:00:00:11", -61, 42, d, 7)),
+              "{\"evt\":\"rx\",\"from\":\"DRONE_2\",\"to\":\"*\",\"mac\":\"02:00:00:00:00:11\",\"rssi\":-61,\"seq\":42,\"data\":{\"x\":1}}\n");
+    CHECK_STR(fmt_str(sw_fmt_mesh_packet(B, 512, false, "DRONE_2", "DRONE_1", "02:00:00:00:00:11", -61, 42, d, 7)),
+              "{\"evt\":\"rx\",\"from\":\"DRONE_2\",\"to\":\"DRONE_1\",\"mac\":\"02:00:00:00:00:11\",\"rssi\":-61,\"seq\":42,\"data\":{\"x\":1}}\n");
+    CHECK_STR(fmt_str(sw_fmt_mesh_packet(B, 512, true, "DRONE_2", NULL, "02:00:00:00:00:11", -61, 120, d, 7)),   /* peer_state: no `to` */
               "{\"evt\":\"peer_state\",\"from\":\"DRONE_2\",\"mac\":\"02:00:00:00:00:11\",\"rssi\":-61,\"age_ms\":120,\"data\":{\"x\":1}}\n");
     CHECK_STR(fmt_str(sw_fmt_peer(B, 512, "DRONE_2", "02:00:00:00:00:11", true)),
               "{\"evt\":\"peer\",\"from\":\"DRONE_2\",\"mac\":\"02:00:00:00:00:11\",\"state\":\"joined\"}\n");
@@ -199,9 +201,9 @@ static void fmt_exact_tests(void)
               "{\"evt\":\"error\",\"reason\":\"dup_id\",\"id\":\"DRONE_2\",\"mac\":\"02:00:00:00:00:11\"}\n");
     /* the writers never embed a line break or a NUL, whatever they are given */
     const uint8_t nl[] = "{\"x\":1}\n{\"evt\":\"pwn\"}";
-    CHECK_INT(sw_fmt_mesh_packet(B, 512, false, "A", "02:00:00:00:00:11", 0, 1, nl, sizeof nl - 1), -1);
-    CHECK_INT(sw_fmt_mesh_packet(B, 512, false, "A", "02:00:00:00:00:11", 0, 1, (const uint8_t *)"{\r}", 3), -1);
-    CHECK_INT(sw_fmt_mesh_packet(B, 40, false, "A", "02:00:00:00:00:11", 0, 1, d, 7), -1);   /* too small: -1, never a cut line */
+    CHECK_INT(sw_fmt_mesh_packet(B, 512, false, "A", "*", "02:00:00:00:00:11", 0, 1, nl, sizeof nl - 1), -1);
+    CHECK_INT(sw_fmt_mesh_packet(B, 512, false, "A", "*", "02:00:00:00:00:11", 0, 1, (const uint8_t *)"{\r}", 3), -1);
+    CHECK_INT(sw_fmt_mesh_packet(B, 40, false, "A", "*", "02:00:00:00:00:11", 0, 1, d, 7), -1);   /* too small: -1, never a cut line */
 }
 
 /* ------------------------------------------------------------------ 3. the adapter on a real engine */
@@ -366,6 +368,37 @@ static int count(const char *evt)
 }
 static void clear_lines(void) { G.nlines = 0; }
 
+/* rx.to end to end (contract 8.2): the air frame's UNICAST flag decides, and a unicast says OUR id, whatever it is (16 characters here,
+ * the longest line). The line stays within one event slot, and the field order is evt, from, to, mac, rssi, seq, data. */
+static void rx_to_field(void)
+{
+    const char *own = "OWN_ID_SIXTEEN_Z";                          /* 16 characters: [A-Z0-9_]{1,16} */
+    CHECK_INT(strlen(own), 16);
+    setup(own);
+    run(50);
+    announce(PA, "PEER_ID_SIXTEEN_");
+    run(10);
+    clear_lines();
+    msg(PA, "PEER_ID_SIXTEEN_", true, "{\"u\":1}", 7);
+    msg(PA, "PEER_ID_SIXTEEN_", false, "{\"b\":1}", 7);
+    run(10);
+    CHECK_INT(G.nlines, 2);
+    CHECK(has_str(G.lines[0], "to", own));
+    CHECK(has_str(G.lines[1], "to", "*"));
+    for (int i = 0; i < 2; i++) {
+        const char *l = G.lines[i];
+        const char *k[] = {"\"evt\":", "\"from\":", "\"to\":", "\"mac\":", "\"rssi\":", "\"seq\":", "\"data\":"};
+        const char *at = l;
+        for (unsigned j = 0; j < sizeof k / sizeof k[0]; j++) {
+            const char *f = strstr(at, k[j]);
+            CHECK(f != NULL && f >= at);
+            if (f != NULL) at = f + 1;
+        }
+        CHECK(strlen(l) + 1 <= SW_UART_EVT_MAX);
+    }
+    clear_lines();
+}
+
 static void adapter_basic(void)
 {
     setup("DRONE_1");
@@ -386,9 +419,11 @@ static void adapter_basic(void)
     msg(PB, "DRONE_3", false, "{\"b\":\"\\u00e4\"}", 14);
     run(10);
     CHECK_INT(G.nlines, 2);
-    CHECK_STR(G.lines[0], "{\"evt\":\"rx\",\"from\":\"DRONE_2\",\"mac\":\"02:00:00:00:00:11\",\"rssi\":-60,\"seq\":7,"
-                          "\"data\":{\"k\":[1,2,{\"z\":null}]}}");
+    CHECK_STR(G.lines[0], "{\"evt\":\"rx\",\"from\":\"DRONE_2\",\"to\":\"DRONE_1\",\"mac\":\"02:00:00:00:00:11\",\"rssi\":-60,"
+                          "\"seq\":7,\"data\":{\"k\":[1,2,{\"z\":null}]}}");          /* sent to us alone: `to` is our own id */
     CHECK(has_str(G.lines[1], "from", "DRONE_3"));
+    CHECK(has_str(G.lines[1], "to", "*"));                         /* a broadcast */
+    CHECK(strstr(G.lines[1], "\"from\":\"DRONE_3\",\"to\":\"*\",\"mac\"") != NULL);
     CHECK(has_int(G.lines[1], "rssi", -60));
     clear_lines();
 
@@ -396,6 +431,7 @@ static void adapter_basic(void)
     state(PA, "DRONE_2", "{\"alt\":12}", 10, 33);
     run(10);
     CHECK_INT(G.nlines, 1);
+    CHECK(fld(G.lines[0], "to") == NULL);                          /* only `rx` has `to` */
     CHECK_STR(G.lines[0], "{\"evt\":\"peer_state\",\"from\":\"DRONE_2\",\"mac\":\"02:00:00:00:00:11\",\"rssi\":-61,\"age_ms\":33,"
                           "\"data\":{\"alt\":12}}");
     clear_lines();
@@ -1217,8 +1253,9 @@ static void worst_case_sizes(void)
     memset(id.partition, 'p', 16); id.ota_pending = true; memset(id.reset, 'r', 15);
     worst("hello", sw_fmt_hello(b, 512, &id), 512);
     worst("info", sw_fmt_info(b, 512, &id, 4294967295u, 2147483647), 512);
-    worst("rx", sw_fmt_mesh_packet(b, SW_UART_EVT_MAX, false, id16, mac, -128, 65535, d180, 180), SW_UART_EVT_MAX);
-    worst("peer_state", sw_fmt_mesh_packet(b, SW_UART_EVT_MAX, true, id16, mac, -128, 65535, d180, 180), SW_UART_EVT_MAX);
+    worst("rx (to: own 16-char id)", sw_fmt_mesh_packet(b, SW_UART_EVT_MAX, false, id16, id16, mac, -128, 65535, d180, 180), SW_UART_EVT_MAX);
+    worst("rx (to: broadcast)", sw_fmt_mesh_packet(b, SW_UART_EVT_MAX, false, id16, "*", mac, -128, 65535, d180, 180), SW_UART_EVT_MAX);
+    worst("peer_state", sw_fmt_mesh_packet(b, SW_UART_EVT_MAX, true, id16, NULL, mac, -128, 65535, d180, 180), SW_UART_EVT_MAX);
     worst("peer joined", sw_fmt_peer(b, SW_UART_EVT_MAX, id16, mac, true), SW_UART_EVT_MAX);
     worst("peer lost", sw_fmt_peer(b, SW_UART_EVT_MAX, id16, mac, false), SW_UART_EVT_MAX);
     worst("error dup_id", sw_fmt_dup_id(b, SW_UART_EVT_MAX, id16, mac), SW_UART_EVT_MAX);
@@ -1500,6 +1537,7 @@ void test_uart_v2(void)
     parse_tests();
     fmt_exact_tests();
     adapter_basic();
+    rx_to_field();
     adapter_send();
     adapter_sent_latency();
     adapter_config_status();

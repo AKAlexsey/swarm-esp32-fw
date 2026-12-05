@@ -149,7 +149,7 @@ static bool object_ok(sw_mesh_uart_t *u, const uint8_t *data, size_t len)
     return sw_mj_parse(&u->doc, (const char *)data, len) == SW_MJ_OK;
 }
 
-static void packet(sw_mesh_uart_t *u, const uint8_t *src, bool state, uint16_t seq_or_age, const uint8_t *data,
+static void packet(sw_mesh_uart_t *u, const uint8_t *src, bool state, bool uni, uint16_t seq_or_age, const uint8_t *data,
                    size_t len, int8_t rssi)
 {
     if (!object_ok(u, data, len)) {
@@ -161,16 +161,17 @@ static void packet(sw_mesh_uart_t *u, const uint8_t *src, bool state, uint16_t s
         return;                                     /* the engine delivers only for table entries: cannot happen */
     }
     char mac[18]; sw_fmt_mac(mac, src);
-    push_event(u, state, sw_fmt_mesh_packet(u->out, EVT_CAP, state, p->id, mac, rssi, seq_or_age, data, len));
+    /* rx.to (contract 8.2): the air frame's UNICAST flag says whether it was sent to us alone, and then it was sent to our id */
+    const char *to = uni ? sw_mesh_get_id(u->mesh) : "*";
+    push_event(u, state, sw_fmt_mesh_packet(u->out, EVT_CAP, state, p->id, to, mac, rssi, seq_or_age, data, len));
 }
 static void on_msg(void *ctx, const uint8_t *src, bool uni, uint16_t seq, const uint8_t *data, size_t len, int8_t rssi)
 {
-    (void)uni;
-    packet(ctx, src, false, seq, data, len, rssi);
+    packet(ctx, src, false, uni, seq, data, len, rssi);
 }
 static void on_state(void *ctx, const uint8_t *src, uint16_t age, const uint8_t *data, size_t len, int8_t rssi)
 {
-    packet(ctx, src, true, age, data, len, rssi);
+    packet(ctx, src, true, false, age, data, len, rssi);
 }
 static void on_dup(void *ctx, const uint8_t *src, const char *id)
 {

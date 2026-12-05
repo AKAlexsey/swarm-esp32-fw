@@ -52,7 +52,9 @@ int sw_fmt_ota_confirmed(char *buf, size_t cap, int64_t rid);
  * again, including physical-line framing, before these raw serialized bytes may be embedded. */
 int sw_fmt_mesh_config(char *buf, size_t cap, const sw_mesh_cfg_t *cfg, int power_dbm, int64_t rid);
 int sw_fmt_sent(char *buf, size_t cap, uint16_t seq, bool ok, const char *reason, int64_t rid);
-int sw_fmt_mesh_packet(char *buf, size_t cap, bool state, const char *id, const char *mac, int rssi,
+/* `rx` (state false) and `peer_state` (state true). `to` is only written into `rx`: "*" for a broadcast, our own id for a message sent to us
+ * alone (contract 8.2); `peer_state` ignores it (pass NULL). */
+int sw_fmt_mesh_packet(char *buf, size_t cap, bool state, const char *id, const char *to, const char *mac, int rssi,
                        uint16_t seq_or_age, const uint8_t *data, size_t len);
 int sw_fmt_peer(char *buf, size_t cap, const char *id, const char *mac, bool joined);
 int sw_fmt_dup_id(char *buf, size_t cap, const char *id, const char *mac);
